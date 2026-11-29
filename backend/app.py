@@ -249,6 +249,11 @@ def convert(job_id, source, output, preset, enhance=False):
 def run_job(job_id, source, output, preset, enhance=False):
     # Waits for a free slot (the job shows as "Queued" meanwhile), then converts.
     with slots:
+        with lock:
+            # A queued job may have been deleted while waiting for a worker slot.
+            if job_id not in jobs:
+                return
+            jobs[job_id]["status"] = "Processing"
         try:
             convert(job_id, source, output, preset, enhance)
         finally:
@@ -368,6 +373,34 @@ def upload():
 def get_jobs():
     with lock:
         return jsonify(list(jobs.values()))
+
+
+@app.delete("/api/jobs/<job_id>")
+def delete_job(job_id):
+    """Delete a queued or finished job and its source/output files."""
+    with lock:
+        job = jobs.get(job_id)
+        if not job:
+            return jsonify(error="This video was not found. It may already have been deleted."), 404
+        if job["status"] == "Processing":
+            return jsonify(error="This video is currently processing. Wait until it finishes before deleting it."), 409
+
+        # A queued worker checks this record after acquiring its semaphore slot.
+        jobs.pop(job_id, None)
+        created.pop(job_id, None)
+        output_name = job.get("output", "")
+
+    # File names are generated with the job ID prefix; never accept paths from the client.
+    for path in UPLOADS.glob(f"{job_id}_*"):
+        if path.is_file():
+            path.unlink(missing_ok=True)
+    if output_name:
+        (CONVERTED / Path(output_name).name).unlink(missing_ok=True)
+    for path in CONVERTED.glob(f"{job_id}_*"):
+        if path.is_file():
+            path.unlink(missing_ok=True)
+
+    return jsonify(message="Video deleted successfully.", id=job_id)
 
 
 @app.get("/api/download/<job_id>")
