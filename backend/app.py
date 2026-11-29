@@ -159,7 +159,7 @@ def run_ffmpeg(command, job_id, total_duration):
                     jobs[job_id]["progress"] = max(jobs[job_id]["progress"], progress)
             except ValueError:
                 pass
-        elif line.strip() and not re.match(r"^[a-z_0-9]+= ", line):
+        elif line.strip() and not re.match(r"^[a-z_0-9]+=", line):
             notes.append(line.strip())
     return process.wait(), notes
 
@@ -195,10 +195,12 @@ def convert(job_id, source, output, preset, enhance=False):
         with lock:
             jobs[job_id]["enhancement_applied"] = enhancement_applied
 
-        common = [
+        command_prefix = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(source), "-vf", video_filters,
-            "-c:a", "aac", "-b:a", "192k",
+            "-c:a", "aac", "-b:a", "192k"
+        ]
+        command_suffix = [
             "-movflags", "+faststart",
             "-progress", "pipe:1", "-nostats", str(output)
         ]
@@ -214,7 +216,7 @@ def convert(job_id, source, output, preset, enhance=False):
         last_notes = deque(maxlen=8)
         for index, (encoder_name, encoder_args) in enumerate(encoder_attempts):
             output.unlink(missing_ok=True)
-            command = common[:-6] + encoder_args + common[-6:]
+            command = command_prefix + encoder_args + command_suffix
             # Keep progress arguments after the encoder options and before the output path.
             code, notes = run_ffmpeg(command, job_id, total)
             last_notes = notes
