@@ -145,3 +145,9 @@ footer{border-top:1px solid var(--line);margin-top:58px;padding-top:18px;color:v
   *,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}
   .reveal-on-scroll{opacity:1!important}
 }
+
+/* Destructive action: visible but secondary to the download action. */
+.delete-video{display:inline-flex;align-items:center;justify-content:center;margin-top:8px;padding:7px 11px;border:1px solid #b85b6870;border-radius:9px;background:#8d334018;color:#e7a0a8;font:inherit;font-size:12px;font-weight:600;cursor:pointer;transition:background .2s,border-color .2s}
+.delete-video:hover{background:#8d334038;border-color:#d47b86}
+.delete-video:disabled{opacity:.55;cursor:wait}
+.queue-right .delete-video{margin-top:4px}
