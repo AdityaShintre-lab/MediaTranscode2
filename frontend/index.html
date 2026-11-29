@@ -135,7 +135,7 @@
               <span class="upload-symbol"><svg class="ico" aria-hidden="true"><use href="#i-up"/></svg></span><strong>Drop your video here</strong><span class="muted">or <u>browse files</u> from your computer</span><small>MP4, MOV or MKV, up to 500 MB</small>
               <span class="file-picked" id="file-picked"></span>
             </label>
-            <div class="form-card"><label for="preset">Output preset</label><select id="preset"><option value="1080p">1080p · Full HD</option><option value="720p" selected>720p · HD</option><option value="480p">480p · Standard</option></select><div class="form-note">Your video will be converted to MP4 format.</div></div>
+            <div class="form-card"><label for="preset">Output preset</label><select id="preset"><option value="1080p">1080p · Full HD</option><option value="720p" selected>720p · HD</option><option value="480p">480p · Standard</option></select><label class="enhance-option" for="enhance-sharpness"><input type="checkbox" id="enhance-sharpness"><span><strong>Enhance sharpness when upscaling</strong><small>Light denoising and detail sharpening are applied only when increasing resolution.</small></span></label><div class="form-note">Your video will be converted to MP4 format.</div></div>
             <div class="form-footer"><span class="muted">Your original file stays unchanged.</span><button class="primary" id="upload-button" type="submit">Start conversion</button></div>
             <p class="form-message" id="form-message" role="status"></p>
           </form>
