@@ -129,6 +129,7 @@ $("upload-form").addEventListener("submit", async event => {
   const form = new FormData();
   form.append("video", file);
   form.append("preset", $("preset").value);
+  form.append("enhance", $("enhance-sharpness").checked ? "true" : "false");
   try {
     const result = await apiJson("/api/upload", {method:"POST", body:form});
     result.localAdded = Date.now();
