@@ -102,6 +102,11 @@ select option{background:var(--panel)}
 .file-picked{font-size:14px;color:var(--good)}
 .form-card{padding:22px;margin-top:16px}.form-card>label{display:block;color:var(--haze);font-size:14px;font-weight:500;margin-bottom:9px}
 .form-note{font-size:14px;color:var(--haze);margin-top:10px}
+.enhance-option{display:flex!important;align-items:flex-start;gap:12px;margin:18px 0 0!important;padding:14px 15px;border:1px solid var(--line);border-radius:13px;background:#11163088;cursor:pointer}
+.enhance-option input{width:17px;height:17px;flex-shrink:0;margin:3px 0 0;accent-color:var(--ember)}
+.enhance-option span{display:grid;gap:4px}
+.enhance-option strong{font-size:14px;font-weight:550;color:var(--star)}
+.enhance-option small{font-size:13px;line-height:1.45;color:var(--haze)}
 .form-footer{display:flex;align-items:center;justify-content:space-between;margin-top:20px}
 .form-message{font-size:14px;color:var(--ember);min-height:1.5em}
 .queue-list{display:grid;gap:12px}
