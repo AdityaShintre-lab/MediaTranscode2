@@ -1,0 +1,120 @@
+# Deploying MediaTranscode2 (Vercel frontend + Render backend)
+
+```
+ Browser ──► Vercel (frontend/: HTML, CSS, JS)          static files only
+    │
+    └──────► Render (Dockerfile: Flask + FFmpeg)        /api/upload  /api/jobs  /api/download/<id>
+```
+
+Vercel static hosting cannot run Flask or FFmpeg. The frontend lives on Vercel; the Python backend
+and FFmpeg run on Render as a Docker web service. The two are different websites, so the browser
+needs two things this repository now provides: the frontend must know the backend's address
+(`frontend/config.js`) and the backend must allow the frontend's address (`CORS_ORIGINS`).
+
+## What to know about Render before you start
+
+| Topic | What it means for this app |
+| --- | --- |
+| **Temporary disk** | A Render web service's disk is wiped on every deploy, restart and spin-down. Uploads and converted files are scratch data, and a finished download can disappear. A persistent disk exists only on paid services. |
+| **Free instances sleep** | A free web service spins down after 15 minutes without traffic and takes about a minute to wake. The first request after a quiet period can be slow or fail; the frontend shows a "starting up" message and keeps polling. |
+| **Restarts kill running work** | A deploy or restart stops any conversion in progress and empties the in-memory job list. The frontend marks such jobs as failed so they don't spin forever. |
+| **FFmpeg** | Not installed by default on Render's Python runtime, which is why this project deploys with a `Dockerfile` that installs it. |
+| **CPU and memory** | Transcoding is heavy. Small and free instances are slow and can run out of memory on large 1080p files. Watch the service's Metrics tab and move to a bigger plan if conversions fail or crawl. |
+| **Large uploads** | I could not confirm Render's request-size and timeout limits from its documentation. Test a file close to 500 MB on your actual plan before relying on it. While uploading, the server needs scratch space of roughly 1 to 1.5 times the file size twice over (upload buffer plus the saved copy), plus the converted output. |
+| **One worker** | Job progress lives in the memory of one process. The Dockerfile therefore runs a single gunicorn worker with 8 threads. Do not raise `--workers` or scale to several instances without moving job state to a database or queue. |
+
+## 1. Deploy the backend on Render
+
+1. Push this repository to GitHub (it must contain `Dockerfile` and `render.yaml` at the root).
+2. In Render: **New → Blueprint**, select the repository, and approve `render.yaml`.
+3. When asked for `CORS_ORIGINS`, enter your Vercel address, for example `https://mediatranscode2.vercel.app`.
+   (You can type a placeholder now and fix it in step 3.)
+4. Wait for the first build (it installs FFmpeg, so allow a few minutes).
+5. Copy the service URL from the Render dashboard, e.g. `https://mediatranscode2-api.onrender.com`.
+6. Check it: open `https://<your-service>.onrender.com/api/health`. You should see JSON with
+   `"status": "ok"`, `"ffmpeg": true` and `"ffprobe": true`.
+
+The region in `render.yaml` is `singapore`; Render does not allow changing a service's region later,
+so edit it before creating the service if you want a different one.
+
+Manual alternative to the Blueprint: **New → Web Service**, connect the repo, choose **Docker** as the
+language, set **Health Check Path** to `/api/health`, and add the environment variables below.
+
+### Render environment variables
+
+| Variable | Value | Required | Purpose |
+| --- | --- | --- | --- |
+| `CORS_ORIGINS` | `https://your-project.vercel.app` | **Yes** | Websites allowed to call the API. Comma-separate several, e.g. a custom domain too. Scheme and host only, no path. |
+| `SERVE_FRONTEND` | `0` | Set by `render.yaml` | API only; the frontend is on Vercel. |
+| `MAX_CONCURRENT_JOBS` | `1` | Set by `render.yaml` | How many FFmpeg conversions run at once. Others wait as "Queued". |
+| `CLEANUP_AFTER_HOURS` | `6` | Set by `render.yaml` | Deletes each source upload after conversion, and finished files and jobs after this many hours. `0` disables it. |
+| `DATA_DIR` | e.g. `/data` | Optional | Only if you attach a persistent disk; set it to the disk's mount path. |
+| `PORT` | (leave alone) | Provided by Render | The Docker command binds to it automatically. |
+
+Vercel needs **no** environment variables.
+
+## 2. Point the frontend at the backend
+
+Open `frontend/config.js` and put your Render URL into `PRODUCTION_API_BASE`:
+
+```js
+var PRODUCTION_API_BASE = "https://mediatranscode2-api.onrender.com";
+```
+
+No trailing slash. This value is used on every address except `localhost` and `127.0.0.1`, which keep
+using the local server. Commit and push.
+
+## 3. Deploy the frontend on Vercel
+
+1. Import the repository in Vercel.
+2. Under **Settings → General → Root Directory**, choose `frontend` (that is where `vercel.json` lives).
+3. Framework preset **Other**, no build command, no output directory.
+4. Every push to the connected branch redeploys. After step 2's push, Vercel picks up the new `config.js`.
+5. Make sure the exact address people open (including any custom domain) is listed in Render's `CORS_ORIGINS`.
+
+### Vercel preview deployments
+
+Each preview gets its own address, which `CORS_ORIGINS` would otherwise block. You can allow them with a
+wildcard that matches one hostname label, e.g. `https://mediatranscode2-*.vercel.app`. Use your own project
+prefix; allowing all of `*.vercel.app` would let anyone's Vercel site call your backend. A bare `*` allows
+every website and is not recommended.
+
+## 4. Check that it works
+
+1. Open your Vercel site, go to **Upload Clip**, choose a small MP4, pick a preset and press **Start conversion**.
+2. On a sleeping free instance the first attempt may show "starting up". Wait a minute and retry.
+3. Open DevTools → Network: the requests should go to your `onrender.com` address and return JSON.
+
+## Troubleshooting
+
+| What you see | Cause and fix |
+| --- | --- |
+| `Unexpected token 'T', "The page c"... is not valid JSON` | The old behaviour: the frontend called `/api/...` on Vercel. Make sure the new `script.js` and `config.js` are deployed. |
+| "No backend URL is set in frontend/config.js" | `PRODUCTION_API_BASE` is still empty. Set it and redeploy the frontend. |
+| "Check the backend URL in frontend/config.js" | The URL is wrong, or points at something that is not this backend. Open `<url>/api/health` in the browser. |
+| "Could not reach the conversion server" | The service is asleep or down, or the browser blocked the request. In DevTools → Console, a message about CORS means the Vercel address is missing from `CORS_ORIGINS` (no trailing path; `http` vs `https` and `www.` matter). |
+| "The conversion server is starting up or busy (HTTP 502/503/504)" | Render is waking or restarting the service. Wait and retry. |
+| Job fails with "FFmpeg could not convert this video." | Check the Render logs: the last FFmpeg error lines are printed there. |
+| Job fails with "The server restarted and lost this job" | The instance restarted or redeployed during conversion. Upload again. |
+| "This converted video is no longer on the server" | The file was cleaned up or the instance restarted. Convert again and download promptly. |
+
+## Local development (unchanged)
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python backend/app.py
+```
+
+Open http://127.0.0.1:8000. Flask serves the frontend and the API from one address, so `config.js`
+leaves the API address empty and no CORS is involved. `gunicorn` in `requirements.txt` is skipped on
+Windows automatically.
+
+## Not covered by this setup
+
+- **No login and shared job list.** `/api/jobs` lists every job on the server and `/api/download/<id>`
+  serves any finished file to anyone who has the ID. Anyone who finds your Render URL can also upload and
+  use your CPU. That is fine for a personal demo; add per-user isolation or a shared access key before
+  sharing it publicly.
+- **Jobs are in memory.** They do not survive restarts (by design, see the Render notes above).

@@ -1,0 +1,26 @@
+# Render Blueprint for the MediaTranscode2 BACKEND (Flask + FFmpeg).
+# The frontend stays on Vercel. See DEPLOYMENT.md for the full walkthrough.
+services:
+  - type: web
+    name: mediatranscode2-api
+    runtime: docker            # needed so FFmpeg can be installed (see Dockerfile)
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    region: singapore          # pick the region closest to you and your users
+    plan: free                 # free is fine to try it; use a paid plan for real use (see DEPLOYMENT.md)
+    healthCheckPath: /api/health
+    envVars:
+      # Your Vercel site, e.g. https://mediatranscode2.vercel.app (comma-separate several).
+      # Render asks for this value when you create the Blueprint.
+      - key: CORS_ORIGINS
+        sync: false
+      # The frontend is on Vercel, so the backend serves the API only.
+      - key: SERVE_FRONTEND
+        value: "0"
+      # Convert one video at a time; further uploads wait as "Queued".
+      - key: MAX_CONCURRENT_JOBS
+        value: "1"
+      # Disk is temporary on Render: delete source uploads right after conversion and
+      # remove finished files and jobs after 6 hours.
+      - key: CLEANUP_AFTER_HOURS
+        value: "6"

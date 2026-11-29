@@ -1,0 +1,13 @@
+# The image only needs backend/ and requirements.txt.
+frontend/
+tools/
+.git/
+.github/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+uploads/
+converted/
+.env
+*.md

@@ -73,6 +73,7 @@ The earlier film-frame flight (`frontend/frames/`, `tools/make_frames.py`) is ke
 ## Simple project structure
 
 - `backend/app.py` — Flask routes, upload checks and FFmpeg conversion
+- `frontend/config.js` — backend address for hosted deployments (empty = same origin, used locally)
 - `frontend/index.html` — page structure and all copy
 - `frontend/style.css` — base styles and the workspace
 - `frontend/cinema.css` — film stage, entrance and story scenes
@@ -85,6 +86,12 @@ The earlier film-frame flight (`frontend/frames/`, `tools/make_frames.py`) is ke
 - `frontend/js/overture.js` — the entrance
 - `frontend/js/sound.js` — synthesized sound
 - `tools/film/` — renders and encodes the film
+- `Dockerfile`, `render.yaml`, `.dockerignore` — backend deployment on Render (FFmpeg + gunicorn)
+- `DEPLOYMENT.md` — how to host the frontend on Vercel and the backend on Render
 
 Uploaded and converted files are created automatically in `uploads/` and `converted/`.
-Jobs are kept in memory, so the queue clears when the server restarts. This is a local demo version, not a production deployment.
+Jobs are kept in memory, so the queue clears when the server restarts.
+
+## Hosting it online
+
+The frontend can be hosted on Vercel and the backend (Flask + FFmpeg) on Render. Vercel's static hosting cannot run the backend. See [DEPLOYMENT.md](DEPLOYMENT.md) for the steps, environment variables and Render's limitations. Running locally as described above is unchanged.

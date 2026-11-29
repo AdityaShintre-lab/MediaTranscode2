@@ -1,18 +1,44 @@
 import os
 import re
+import time
 import uuid
+import shutil
 import mimetypes
 import threading
 import subprocess
+from collections import deque
 from pathlib import Path
 from flask import Flask, jsonify, request, send_file, send_from_directory
+from werkzeug.exceptions import HTTPException
 
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
-UPLOADS = ROOT / "uploads"
-CONVERTED = ROOT / "converted"
-UPLOADS.mkdir(exist_ok=True)
-CONVERTED.mkdir(exist_ok=True)
+
+# Where uploads and converted files are written. Locally this is the project folder, as before.
+# On a host with an attached disk, point DATA_DIR at the mount path.
+DATA_DIR = Path(os.environ.get("DATA_DIR") or ROOT)
+UPLOADS = DATA_DIR / "uploads"
+CONVERTED = DATA_DIR / "converted"
+UPLOADS.mkdir(parents=True, exist_ok=True)
+CONVERTED.mkdir(parents=True, exist_ok=True)
+
+
+def env_number(name, default, cast=int):
+    try:
+        return max(cast(0), cast(os.environ.get(name, default)))
+    except ValueError:
+        return cast(default)
+
+
+# ---- Deployment settings (all optional; the defaults match the old local behaviour) ----
+# SERVE_FRONTEND=0      API only. Use it when the frontend is hosted elsewhere (Vercel).
+# CORS_ORIGINS=...      Comma-separated sites allowed to call this API from a browser.
+# MAX_CONCURRENT_JOBS   How many FFmpeg conversions run at once; extra uploads wait as "Queued".
+# CLEANUP_AFTER_HOURS   0 = keep files forever (local). >0 = delete finished files and old
+#                       jobs after that many hours, and delete each source upload once converted.
+SERVE_FRONTEND = os.environ.get("SERVE_FRONTEND", "1") != "0"
+MAX_CONCURRENT_JOBS = max(1, env_number("MAX_CONCURRENT_JOBS", 2))
+CLEANUP_AFTER_HOURS = env_number("CLEANUP_AFTER_HOURS", 0, float)
 
 # Windows can map these to the wrong type in its registry, which makes browsers
 # refuse JavaScript modules and fonts. Set them explicitly.
@@ -26,13 +52,46 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
 
 jobs = {}
+created = {}  # job id -> time the job was created, used only for cleanup
 lock = threading.Lock()
+slots = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
 ALLOWED = {".mp4", ".mov", ".mkv"}
 PRESETS = {
     "1080p": ["-vf", "scale=-2:1080"],
     "720p": ["-vf", "scale=-2:720"],
     "480p": ["-vf", "scale=-2:480"],
 }
+
+# ---- CORS ----------------------------------------------------------------------------------
+# The browser only lets a page on one site (Vercel) read responses from another (Render) when
+# the response says so. An entry may use "*" for one hostname label, e.g.
+# https://mediatranscode2-*.vercel.app for preview deployments. A bare "*" allows every site.
+LOCAL_ORIGINS = ["http://127.0.0.1:8000", "http://localhost:8000"]
+_configured = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
+ALLOW_ANY_ORIGIN = "*" in _configured
+ALLOWED_ORIGINS = [
+    re.compile(re.escape(o.rstrip("/")).replace(r"\*", "[A-Za-z0-9-]+"), re.IGNORECASE)
+    for o in LOCAL_ORIGINS + [o for o in _configured if o != "*"]
+]
+
+
+def origin_allowed(origin):
+    return ALLOW_ANY_ORIGIN or any(p.fullmatch(origin) for p in ALLOWED_ORIGINS)
+
+
+@app.after_request
+def add_cors_headers(response):
+    # Runs for every response, including JSON error responses, so the browser can read them.
+    origin = request.headers.get("Origin")
+    if origin and origin_allowed(origin):
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.vary.add("Origin")
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        response.headers["Access-Control-Allow-Headers"] = request.headers.get(
+            "Access-Control-Request-Headers", "Content-Type"
+        )
+        response.headers["Access-Control-Max-Age"] = "600"
+    return response
 
 
 def video_info(path):
@@ -57,15 +116,17 @@ def convert(job_id, source, output, preset):
     try:
         info = video_info(source)
         command = [
-            "ffmpeg", "-y", "-i", str(source),
+            "ffmpeg", "-y", "-loglevel", "error", "-i", str(source),
             *PRESETS[preset], "-c:v", "libx264", "-preset", "veryfast",
             "-c:a", "aac", "-progress", "pipe:1", "-nostats", str(output)
         ]
+        # stderr is merged into stdout so FFmpeg's error text can be logged on failure.
         process = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, bufsize=1
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", bufsize=1
         )
         total = max(info["duration"] * 1_000_000, 1)
+        notes = deque(maxlen=6)
         for line in process.stdout:
             if line.startswith("out_time_ms="):
                 try:
@@ -75,8 +136,11 @@ def convert(job_id, source, output, preset):
                         jobs[job_id]["progress"] = max(0, progress)
                 except ValueError:
                     pass
+            elif line.strip() and not re.match(r"^[a-z_0-9]+=", line):
+                notes.append(line.strip())  # progress lines are key=value; anything else is an error
         code = process.wait()
         if code != 0:
+            app.logger.error("FFmpeg failed for job %s (exit %s): %s", job_id, code, " | ".join(notes))
             raise RuntimeError("FFmpeg could not convert this video.")
         with lock:
             jobs[job_id].update(status="Done", progress=100, output=output.name)
@@ -88,19 +152,72 @@ def convert(job_id, source, output, preset):
             jobs[job_id].update(status="Failed", error=str(error))
 
 
-@app.get("/")
-def home():
-    return send_from_directory(FRONTEND, "index.html")
+def run_job(job_id, source, output, preset):
+    # Waits for a free slot (the job shows as "Queued" meanwhile), then converts.
+    with slots:
+        try:
+            convert(job_id, source, output, preset)
+        finally:
+            with lock:
+                finished = jobs[job_id]["status"] == "Done"
+            if not finished:
+                output.unlink(missing_ok=True)  # drop a partial file from a failed conversion
+            if CLEANUP_AFTER_HOURS:
+                source.unlink(missing_ok=True)  # the upload is no longer needed
 
 
-@app.get("/assets/<path:name>")
-def assets(name):
-    return send_from_directory(FRONTEND, name)
+def purge_old_files():
+    """Delete finished jobs and files older than CLEANUP_AFTER_HOURS (never running jobs)."""
+    cutoff = time.time() - CLEANUP_AFTER_HOURS * 3600
+    with lock:
+        active = {i for i, j in jobs.items() if j["status"] in ("Queued", "Processing")}
+        for job_id in [i for i in jobs if i not in active and created.get(i, 0) < cutoff]:
+            jobs.pop(job_id, None)
+            created.pop(job_id, None)
+    for folder in (UPLOADS, CONVERTED):
+        for path in folder.iterdir():
+            try:
+                busy = any(path.name.startswith(f"{i}_") for i in active)
+                if path.is_file() and not busy and path.stat().st_mtime < cutoff:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def cleanup_loop():
+    while True:
+        time.sleep(600)
+        try:
+            purge_old_files()
+        except Exception:
+            app.logger.exception("Cleanup failed")
+
+
+if CLEANUP_AFTER_HOURS:
+    threading.Thread(target=cleanup_loop, daemon=True).start()
+
+
+if SERVE_FRONTEND:
+    @app.get("/")
+    def home():
+        return send_from_directory(FRONTEND, "index.html")
+
+
+    @app.get("/assets/<path:name>")
+    def assets(name):
+        return send_from_directory(FRONTEND, name)
+else:
+    @app.get("/")
+    def home():
+        return jsonify({"service": "MediaTranscode API", "status": "ok", "health": "/api/health"})
 
 
 @app.get("/api/health")
 def health():
-    return jsonify({"status": "ok", "message": "MediaTranscode is running"})
+    return jsonify({
+        "status": "ok", "message": "MediaTranscode is running",
+        "ffmpeg": shutil.which("ffmpeg") is not None, "ffprobe": shutil.which("ffprobe") is not None,
+    })
 
 
 @app.post("/api/upload")
@@ -119,7 +236,11 @@ def upload():
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(video.filename).name)
     source = UPLOADS / f"{job_id}_{safe_name}"
     output = CONVERTED / f"{job_id}_{Path(safe_name).stem}_{preset}.mp4"
-    video.save(source)
+    try:
+        video.save(source)
+    except OSError:
+        source.unlink(missing_ok=True)
+        return jsonify(error="The server could not store this upload (it may be out of disk space). Please try again later."), 507
 
     try:
         details = video_info(source)
@@ -136,10 +257,12 @@ def upload():
             "duration": details["duration"], "resolution": details["resolution"],
             "error": "", "output": ""
         }
+        created[job_id] = time.time()
+        snapshot = dict(jobs[job_id])
 
-    thread = threading.Thread(target=convert, args=(job_id, source, output, preset), daemon=True)
+    thread = threading.Thread(target=run_job, args=(job_id, source, output, preset), daemon=True)
     thread.start()
-    return jsonify(jobs[job_id]), 201
+    return jsonify(snapshot), 201
 
 
 @app.get("/api/jobs")
@@ -154,12 +277,33 @@ def download(job_id):
         job = jobs.get(job_id)
     if not job or job["status"] != "Done":
         return jsonify(error="This converted video is not ready."), 404
-    return send_file(CONVERTED / job["output"], as_attachment=True)
+    path = CONVERTED / job["output"]
+    if not path.exists():
+        return jsonify(error="This converted video is no longer on the server. Please convert it again."), 404
+    return send_file(path, as_attachment=True)
 
 
 @app.errorhandler(413)
 def too_large(_error):
     return jsonify(error="File is larger than the 500 MB limit."), 413
+
+
+# Every error leaves the API as JSON, never as an HTML page, so the frontend can always read it.
+ERROR_TEXT = {
+    404: "This endpoint was not found.",
+    405: "This method is not allowed for this endpoint.",
+}
+
+
+@app.errorhandler(HTTPException)
+def http_error(error):
+    return jsonify(error=ERROR_TEXT.get(error.code) or error.description or error.name), error.code
+
+
+@app.errorhandler(Exception)
+def unexpected_error(error):
+    app.logger.exception("Unhandled error")
+    return jsonify(error="Something went wrong on the server. Please try again."), 500
 
 
 if __name__ == "__main__":

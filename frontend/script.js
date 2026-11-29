@@ -8,6 +8,31 @@ const $ = (id) => document.getElementById(id);
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
 const icon = (name, cls = "ico") => `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 
+// Backend address from config.js. "" = same origin (local development).
+const API_BASE = String(window.MEDIATRANSCODE_API_BASE || "").replace(/\/+$/, "");
+const apiUrl = (path) => `${API_BASE}${path}`;
+
+// Every API call goes through here. It always returns parsed JSON or throws an Error with a
+// readable message, so an HTML error page can never reach JSON.parse again.
+async function apiJson(path, options) {
+  let response;
+  try {
+    response = await fetch(apiUrl(path), options);
+  } catch (error) {
+    throw new Error("Could not reach the conversion server. It may be starting up, so wait a minute and try again.");
+  }
+  if (!(response.headers.get("content-type") || "").includes("application/json")) {
+    if ([502, 503, 504].includes(response.status)) {
+      throw new Error(`The conversion server is starting up or busy (HTTP ${response.status}). Wait a minute and try again.`);
+    }
+    throw new Error(`The server did not answer with JSON (HTTP ${response.status}). ` +
+      (API_BASE ? "Check the backend URL in frontend/config.js." : "No backend URL is set in frontend/config.js."));
+  }
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || `Request failed (HTTP ${response.status}).`);
+  return data;
+}
+
 function showPage(name) {
   pages.forEach(page => {
     $(`${page}-page`).classList.toggle("active-page", page === name);
@@ -60,7 +85,7 @@ function renderJobs() {
       <div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div>
       <span class="status ${esc(job.status)}">${esc(job.status)}</span>
       <span class="video-meta"> · ${esc(job.preset)}</span>
-      ${job.status === "Done" ? `<p><a class="job-link" href="/api/download/${esc(job.id)}">Download MP4</a></p>` : ""}
+      ${job.status === "Done" ? `<p><a class="job-link" href="${esc(apiUrl("/api/download/" + job.id))}">Download MP4</a></p>` : ""}
       ${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}
     </article>`).join("") : list.length
     ? `<div class="empty-state">${icon("library", "empty-icon")}<h3>No clips found</h3><p>Try another search or upload a new video.</p><button class="primary" data-go="upload">Upload a clip</button></div>`
@@ -69,7 +94,7 @@ function renderJobs() {
   $("queue-list").innerHTML = list.length ? list.map(job => `
     <article class="queue-card">
       <div class="queue-icon">${icon("play")}</div><div class="queue-info"><h4>${esc(job.filename)}</h4><p>${esc(job.preset)} MP4 · ${readableSize(job.size)}</p><div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div><span class="status ${esc(job.status)}">${esc(job.status)}</span>${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}</div>
-      <div class="queue-right"><b>${job.progress}%</b><p>${job.status === "Done" ? `<a class="job-link" href="/api/download/${esc(job.id)}">Download</a>` : ""}</p></div>
+      <div class="queue-right"><b>${job.progress}%</b><p>${job.status === "Done" ? `<a class="job-link" href="${esc(apiUrl("/api/download/" + job.id))}">Download</a>` : ""}</p></div>
     </article>`).join("") : `<div class="empty-state compact">${icon("clock", "empty-icon")}<h3>No active conversions</h3><p>When you upload a clip, its progress will appear here.</p><button class="primary" data-go="upload">Upload a clip</button></div>`;
 }
 
@@ -105,9 +130,8 @@ $("upload-form").addEventListener("submit", async event => {
   form.append("video", file);
   form.append("preset", $("preset").value);
   try {
-    const response = await fetch("/api/upload", {method:"POST", body:form});
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || "Upload failed.");
+    const result = await apiJson("/api/upload", {method:"POST", body:form});
+    result.localAdded = Date.now();
     jobs.set(result.id, result);
     renderJobs();
     $("upload-form").reset();
@@ -125,20 +149,35 @@ $("upload-form").addEventListener("submit", async event => {
 });
 
 let polling = false;
+const hasActiveJobs = () => [...jobs.values()].some(job => job.status === "Queued" || job.status === "Processing");
 async function pollJobs() {
   if (polling) return;
   polling = true;
   try {
-    const response = await fetch("/api/jobs");
-    const latest = await response.json();
+    const started = Date.now();
+    const latest = await apiJson("/api/jobs");
+    // A restarted server forgets its queue; don't leave those jobs spinning forever.
+    // (Only judge jobs that existed before this poll began; a poll that started earlier can't list them.)
+    const known = new Set(latest.map(job => job.id));
+    jobs.forEach(job => {
+      if (!known.has(job.id) && (job.localAdded ?? 0) < started && (job.status === "Queued" || job.status === "Processing")) {
+        job.status = "Failed";
+        job.error = "The server restarted and lost this job. Please upload the file again.";
+      }
+    });
     latest.forEach(job => jobs.set(job.id, job));
     renderJobs();
-    if (latest.some(job => job.status === "Queued" || job.status === "Processing")) {
+    if (hasActiveJobs()) {
       setTimeout(() => { polling = false; pollJobs(); }, 1200);
       return;
     }
   } catch (error) {
     console.error(error);
+    // Server asleep or briefly unreachable: keep trying while something is still converting.
+    if (hasActiveJobs()) {
+      setTimeout(() => { polling = false; pollJobs(); }, 4000);
+      return;
+    }
   }
   polling = false;
 }
