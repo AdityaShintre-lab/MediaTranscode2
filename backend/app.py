@@ -61,6 +61,12 @@ PRESETS = {
     "720p": ["-vf", "scale=-2:720"],
     "480p": ["-vf", "scale=-2:480"],
 }
+# Maximum output canvas for each preset. The source aspect ratio is preserved.
+PRESET_BOXES = {
+    "1080p": (1920, 1080),
+    "720p": (1280, 720),
+    "480p": (854, 480),
+}
 
 # ---- CORS ----------------------------------------------------------------------------------
 # The browser only lets a page on one site (Vercel) read responses from another (Render) when
@@ -121,11 +127,41 @@ def ffmpeg_has_filters(*filter_names):
         capture_output=True, text=True, check=True
     )
     available = set()
-    for line in (result.stdout + "\n" + result.stderr).splitlines():
+    for line in (result.stdout + "\\n" + result.stderr).splitlines():
         parts = line.split()
         if len(parts) >= 2 and len(parts[0]) == 3:
             available.add(parts[1])
     return all(name in available for name in filter_names)
+
+
+def enhanced_output_size(width, height, preset):
+    """Fit the source inside the preset canvas without stretching portrait footage."""
+    max_width, max_height = PRESET_BOXES[preset]
+    factor = min(max_width / width, max_height / height)
+    out_width = max(2, int(width * factor) // 2 * 2)
+    out_height = max(2, int(height * factor) // 2 * 2)
+    return out_width, out_height, factor
+
+
+def run_ffmpeg(command, job_id, total_duration):
+    """Run FFmpeg while forwarding progress into the in-memory job record."""
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1
+    )
+    notes = deque(maxlen=8)
+    for line in process.stdout:
+        if line.startswith("out_time_ms="):
+            try:
+                current = int(line.split("=", 1)[1])
+                progress = min(99, int(current / max(total_duration, 1) * 100))
+                with lock:
+                    jobs[job_id]["progress"] = max(jobs[job_id]["progress"], progress)
+            except ValueError:
+                pass
+        elif line.strip() and not re.match(r"^[a-z_0-9]+= ", line):
+            notes.append(line.strip())
+    return process.wait(), notes
 
 
 def convert(job_id, source, output, preset, enhance=False):
@@ -133,50 +169,71 @@ def convert(job_id, source, output, preset, enhance=False):
         jobs[job_id]["status"] = "Processing"
     try:
         info = video_info(source)
-        target_height = int(preset[:-1])
-        enhancement_applied = False
         video_filters = PRESETS[preset][1]
-        if enhance and info["height"] and target_height > info["height"]:
-            required_filters = ("hqdn3d", "cas")
-            if not ffmpeg_has_filters(*required_filters):
-                raise RuntimeError(
-                    "Sharpness enhancement is unavailable because this FFmpeg build "
-                    "does not include the required hqdn3d and cas filters. "
-                    "Turn off the enhancement option and try again."
-                )
-            video_filters = (
-                f"hqdn3d=1.5:1.5:6:6,scale=-2:{target_height}:flags=lanczos,cas=0.5"
+        enhancement_applied = False
+        if enhance and info["width"] and info["height"]:
+            target_width, target_height, scale_factor = enhanced_output_size(
+                info["width"], info["height"], preset
             )
-            enhancement_applied = True
+            if scale_factor > 1.0001:
+                required_filters = ("scale", "hqdn3d", "unsharp", "eq")
+                if not ffmpeg_has_filters(*required_filters):
+                    raise RuntimeError(
+                        "Enhanced upscaling is unavailable because this FFmpeg build "
+                        "is missing one or more required filters (scale, hqdn3d, "
+                        "unsharp, eq). Turn off enhancement and try again."
+                    )
+                # Requested order: Lanczos scale -> temporal denoise -> edge sharpening -> tone recovery.
+                video_filters = (
+                    f"scale={target_width}:{target_height}:flags=lanczos,"
+                    "hqdn3d=1.5:1.5:6:6,"
+                    "unsharp=5:5:0.8:3:3:0.4,"
+                    "eq=contrast=1.08:brightness=0.02:saturation=1.12"
+                )
+                enhancement_applied = True
+
         with lock:
             jobs[job_id]["enhancement_applied"] = enhancement_applied
-        command = [
-            "ffmpeg", "-y", "-loglevel", "error", "-i", str(source),
-            "-vf", video_filters, "-c:v", "libx264", "-preset", "veryfast",
-            "-c:a", "aac", "-progress", "pipe:1", "-nostats", str(output)
+
+        common = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(source), "-vf", video_filters,
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            "-progress", "pipe:1", "-nostats", str(output)
         ]
-        # stderr is merged into stdout so FFmpeg's error text can be logged on failure.
-        process = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace", bufsize=1
-        )
-        total = max(info["duration"] * 1_000_000, 1)
-        notes = deque(maxlen=6)
-        for line in process.stdout:
-            if line.startswith("out_time_ms="):
-                try:
-                    current = int(line.split("=", 1)[1])
-                    progress = min(99, int(current / total * 100))
-                    with lock:
-                        jobs[job_id]["progress"] = max(0, progress)
-                except ValueError:
-                    pass
-            elif line.strip() and not re.match(r"^[a-z_0-9]+=", line):
-                notes.append(line.strip())  # progress lines are key=value; anything else is an error
-        code = process.wait()
-        if code != 0:
-            app.logger.error("FFmpeg failed for job %s (exit %s): %s", job_id, code, " | ".join(notes))
-            raise RuntimeError("FFmpeg could not convert this video.")
+        total = info["duration"] * 1_000_000
+
+        # Native Windows builds may have Intel Quick Sync. Try it first, but always
+        # retry with the portable CPU encoder if the driver/device is unavailable.
+        encoder_attempts = []
+        if os.name == "nt":
+            encoder_attempts.append(("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "20"]))
+        encoder_attempts.append(("libx264", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]))
+
+        last_notes = deque(maxlen=8)
+        for index, (encoder_name, encoder_args) in enumerate(encoder_attempts):
+            output.unlink(missing_ok=True)
+            command = common[:-6] + encoder_args + common[-6:]
+            # Keep progress arguments after the encoder options and before the output path.
+            code, notes = run_ffmpeg(command, job_id, total)
+            last_notes = notes
+            if code == 0:
+                with lock:
+                    jobs[job_id]["encoder"] = encoder_name
+                break
+            app.logger.warning(
+                "FFmpeg %s attempt failed for job %s (exit %s): %s",
+                encoder_name, job_id, code, " | ".join(notes)
+            )
+            if index == len(encoder_attempts) - 1:
+                raise RuntimeError(
+                    "FFmpeg could not convert this video. " + (" ".join(last_notes)[:500])
+                )
+            with lock:
+                jobs[job_id]["progress"] = 0
+                jobs[job_id]["encoder_fallback"] = True
+
         with lock:
             jobs[job_id].update(status="Done", progress=100, output=output.name)
     except FileNotFoundError:
