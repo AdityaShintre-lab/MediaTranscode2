@@ -72,7 +72,14 @@ PRESET_BOXES = {
 # The browser only lets a page on one site (Vercel) read responses from another (Render) when
 # the response says so. An entry may use "*" for one hostname label, e.g.
 # https://mediatranscode2-*.vercel.app for preview deployments. A bare "*" allows every site.
-LOCAL_ORIGINS = ["http://127.0.0.1:8000", "http://localhost:8000"]
+LOCAL_ORIGINS = [
+    "https://mediatranscode.vercel.app",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+]
+CORS_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
 _configured = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
 ALLOW_ANY_ORIGIN = "*" in _configured
 ALLOWED_ORIGINS = [
@@ -85,6 +92,26 @@ def origin_allowed(origin):
     return ALLOW_ANY_ORIGIN or any(p.fullmatch(origin) for p in ALLOWED_ORIGINS)
 
 
+@app.before_request
+def handle_cors_preflight():
+    # Handle browser preflight before any route-level or future auth checks.
+    if request.method == "OPTIONS":
+        origin = request.headers.get("Origin")
+        if origin and origin_allowed(origin):
+            response = app.make_response("", 204)
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.vary.add("Origin")
+            response.headers["Access-Control-Allow-Methods"] = CORS_METHODS
+            response.headers["Access-Control-Allow-Headers"] = request.headers.get(
+                "Access-Control-Request-Headers", "Content-Type, Authorization"
+            )
+            response.headers["Access-Control-Max-Age"] = "600"
+            return response
+        if origin:
+            return "", 403
+    return None
+
+
 @app.after_request
 def add_cors_headers(response):
     # Runs for every response, including JSON error responses, so the browser can read them.
@@ -92,9 +119,9 @@ def add_cors_headers(response):
     if origin and origin_allowed(origin):
         response.headers["Access-Control-Allow-Origin"] = origin
         response.vary.add("Origin")
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        response.headers["Access-Control-Allow-Methods"] = CORS_METHODS
         response.headers["Access-Control-Allow-Headers"] = request.headers.get(
-            "Access-Control-Request-Headers", "Content-Type"
+            "Access-Control-Request-Headers", "Content-Type, Authorization"
         )
         response.headers["Access-Control-Max-Age"] = "600"
     return response
