@@ -31,6 +31,8 @@ ffprobe -version
 - MP4, MOV and MKV upload (maximum 500 MB)
 - 1080p, 720p and 480p MP4 output
 - FFmpeg conversion with progress updates
+- Optional enhanced upscaling: Lanczos scaling, temporal denoising, controlled edge sharpening and subtle contrast/colour recovery
+- Native Windows Intel Quick Sync H.264 attempt with automatic libx264 CPU fallback; libx264 CRF 18 on other systems
 - Queue status and converted-file download
 - Responsive layout
 
