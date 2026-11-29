@@ -86,6 +86,7 @@ function renderJobs() {
       <span class="status ${esc(job.status)}">${esc(job.status)}</span>
       <span class="video-meta"> · ${esc(job.preset)}</span>
       ${job.status === "Done" ? `<p><a class="job-link" href="${esc(apiUrl("/api/download/" + job.id))}">Download MP4</a></p>` : ""}
+      ${job.status === "Processing" ? "" : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete video</button>`}
       ${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}
     </article>`).join("") : list.length
     ? `<div class="empty-state">${icon("library", "empty-icon")}<h3>No clips found</h3><p>Try another search or upload a new video.</p><button class="primary" data-go="upload">Upload a clip</button></div>`
@@ -94,9 +95,32 @@ function renderJobs() {
   $("queue-list").innerHTML = list.length ? list.map(job => `
     <article class="queue-card">
       <div class="queue-icon">${icon("play")}</div><div class="queue-info"><h4>${esc(job.filename)}</h4><p>${esc(job.preset)} MP4 · ${readableSize(job.size)}</p><div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div><span class="status ${esc(job.status)}">${esc(job.status)}</span>${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}</div>
-      <div class="queue-right"><b>${job.progress}%</b><p>${job.status === "Done" ? `<a class="job-link" href="${esc(apiUrl("/api/download/" + job.id))}">Download</a>` : ""}</p></div>
+      <div class="queue-right"><b>${job.progress}%</b><p>${job.status === "Done" ? `<a class="job-link" href="${esc(apiUrl("/api/download/" + job.id))}">Download</a>` : ""}</p>${job.status === "Processing" ? "" : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete</button>`}</div>
     </article>`).join("") : `<div class="empty-state compact">${icon("clock", "empty-icon")}<h3>No active conversions</h3><p>When you upload a clip, its progress will appear here.</p><button class="primary" data-go="upload">Upload a clip</button></div>`;
 }
+
+// Delete actions are delegated because library and queue cards are re-rendered.
+document.addEventListener("click", async event => {
+  const button = event.target.closest("[data-delete-job]");
+  if (!button) return;
+  const jobId = button.dataset.deleteJob;
+  const job = jobs.get(jobId);
+  if (!job || job.status === "Processing") return;
+  if (!window.confirm(`Delete "${job.filename}" and its uploaded/converted files? This cannot be undone.`)) return;
+
+  button.disabled = true;
+  button.textContent = "Deleting...";
+  try {
+    await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, {method: "DELETE"});
+    jobs.delete(jobId);
+    renderJobs();
+    toast("Video and its files were deleted.");
+  } catch (error) {
+    button.disabled = false;
+    button.textContent = "Delete";
+    toast(error.message);
+  }
+});
 
 $("search").addEventListener("input", renderJobs);
 $("status-filter").addEventListener("change", renderJobs);
