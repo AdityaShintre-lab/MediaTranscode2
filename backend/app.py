@@ -104,20 +104,55 @@ def video_info(path):
     data = json.loads(result.stdout)
     video = next((s for s in data.get("streams", []) if s.get("width")), {})
     duration = float(data.get("format", {}).get("duration", 0))
+    width = int(video.get("width") or 0)
+    height = int(video.get("height") or 0)
     return {
         "duration": round(duration, 1),
-        "resolution": f'{video.get("width", "?")} × {video.get("height", "?")}'
+        "width": width,
+        "height": height,
+        "resolution": f'{width or "?"} × {height or "?"}'
     }
 
 
-def convert(job_id, source, output, preset):
+def ffmpeg_has_filters(*filter_names):
+    """Return whether this FFmpeg build provides every requested video filter."""
+    result = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-filters"],
+        capture_output=True, text=True, check=True
+    )
+    available = set()
+    for line in (result.stdout + "\n" + result.stderr).splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and len(parts[0]) == 3:
+            available.add(parts[1])
+    return all(name in available for name in filter_names)
+
+
+def convert(job_id, source, output, preset, enhance=False):
     with lock:
         jobs[job_id]["status"] = "Processing"
     try:
         info = video_info(source)
+        target_height = int(preset[:-1])
+        enhancement_applied = False
+        video_filters = PRESETS[preset][1]
+        if enhance and info["height"] and target_height > info["height"]:
+            required_filters = ("hqdn3d", "cas")
+            if not ffmpeg_has_filters(*required_filters):
+                raise RuntimeError(
+                    "Sharpness enhancement is unavailable because this FFmpeg build "
+                    "does not include the required hqdn3d and cas filters. "
+                    "Turn off the enhancement option and try again."
+                )
+            video_filters = (
+                f"hqdn3d=1.5:1.5:6:6,scale=-2:{target_height}:flags=lanczos,cas=0.5"
+            )
+            enhancement_applied = True
+        with lock:
+            jobs[job_id]["enhancement_applied"] = enhancement_applied
         command = [
             "ffmpeg", "-y", "-loglevel", "error", "-i", str(source),
-            *PRESETS[preset], "-c:v", "libx264", "-preset", "veryfast",
+            "-vf", video_filters, "-c:v", "libx264", "-preset", "veryfast",
             "-c:a", "aac", "-progress", "pipe:1", "-nostats", str(output)
         ]
         # stderr is merged into stdout so FFmpeg's error text can be logged on failure.
@@ -152,11 +187,11 @@ def convert(job_id, source, output, preset):
             jobs[job_id].update(status="Failed", error=str(error))
 
 
-def run_job(job_id, source, output, preset):
+def run_job(job_id, source, output, preset, enhance=False):
     # Waits for a free slot (the job shows as "Queued" meanwhile), then converts.
     with slots:
         try:
-            convert(job_id, source, output, preset)
+            convert(job_id, source, output, preset, enhance)
         finally:
             with lock:
                 finished = jobs[job_id]["status"] == "Done"
@@ -224,6 +259,7 @@ def health():
 def upload():
     video = request.files.get("video")
     preset = request.form.get("preset", "720p")
+    enhance = request.form.get("enhance", "false").lower() in ("1", "true", "yes", "on")
     if not video or not video.filename:
         return jsonify(error="Choose a video first."), 400
     if preset not in PRESETS:
@@ -255,12 +291,16 @@ def upload():
             "id": job_id, "filename": safe_name, "size": round(source.stat().st_size / (1024 * 1024), 2),
             "preset": preset, "status": "Queued", "progress": 0,
             "duration": details["duration"], "resolution": details["resolution"],
+            "input_width": details.get("width", 0), "input_height": details.get("height", 0),
+            "enhance_requested": enhance, "enhancement_applied": False,
             "error": "", "output": ""
         }
         created[job_id] = time.time()
         snapshot = dict(jobs[job_id])
 
-    thread = threading.Thread(target=run_job, args=(job_id, source, output, preset), daemon=True)
+    thread = threading.Thread(
+        target=run_job, args=(job_id, source, output, preset, enhance), daemon=True
+    )
     thread.start()
     return jsonify(snapshot), 201
 
