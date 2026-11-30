@@ -98,7 +98,7 @@ def handle_cors_preflight():
     if request.method == "OPTIONS":
         origin = request.headers.get("Origin")
         if origin and origin_allowed(origin):
-            response = app.make_response("", 204)
+            response = app.response_class("", status=204)
             response.headers["Access-Control-Allow-Origin"] = origin
             response.vary.add("Origin")
             response.headers["Access-Control-Allow-Methods"] = CORS_METHODS
