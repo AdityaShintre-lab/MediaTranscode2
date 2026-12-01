@@ -13,6 +13,7 @@ from collections import deque, defaultdict
 from pathlib import Path
 from flask import Flask, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
@@ -53,6 +54,9 @@ mimetypes.add_type("font/woff2", ".woff2")
 mimetypes.add_type("image/svg+xml", ".svg")
 
 app = Flask(__name__)
+if os.environ.get("TRUST_PROXY", "0") == "1":
+    # Render's proxy sets the forwarded headers; trust one hop only in hosted deployment.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
 
 jobs = {}
