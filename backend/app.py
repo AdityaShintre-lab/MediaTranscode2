@@ -365,8 +365,13 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
     with slots:
         with lock:
             # A queued job may have been deleted while waiting for a worker slot.
-            if job_id not in jobs or jobs[job_id]["status"] == "Cancelled":
-                source.unlink(missing_ok=True)
+            if job_id not in jobs:
+                return
+            if jobs[job_id]["status"] == "Cancelled":
+                group_id = jobs[job_id].get("group_id")
+                active_siblings = any(j.get("group_id") == group_id and j.get("status") in ("Queued", "Processing") for other_id, j in jobs.items() if other_id != job_id)
+                if not active_siblings:
+                    source.unlink(missing_ok=True)
                 return
             jobs[job_id]["status"] = "Processing"
         try:
@@ -375,11 +380,12 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
             with lock:
                 current = jobs.get(job_id)
                 finished = current and current["status"] == "Done"
-                still_exists = current is not None
+                group_id = current.get("group_id") if current else None
+                active_siblings = any(j.get("group_id") == group_id and j.get("status") in ("Queued", "Processing") for other_id, j in jobs.items() if other_id != job_id)
             if not finished:
                 output.unlink(missing_ok=True)  # drop a partial file from a failed conversion
-            if CLEANUP_AFTER_HOURS or not still_exists:
-                source.unlink(missing_ok=True)  # source no longer needed or deleted
+            if not active_siblings:
+                source.unlink(missing_ok=True)  # shared upload source is deleted when the last sibling job finishes
 
 
 def purge_old_files():
@@ -393,7 +399,9 @@ def purge_old_files():
     for folder in (UPLOADS, CONVERTED):
         for path in folder.iterdir():
             try:
-                busy = any(path.name.startswith(f"{i}_") for i in active)
+                busy = any(path.name.startswith(f"{i}_") for i in active) or any(
+                    path.name.startswith(f"{jobs[i].get('group_id', i)}_") for i in active if i in jobs
+                )
                 if path.is_file() and not busy and path.stat().st_mtime < cutoff:
                     path.unlink(missing_ok=True)
             except OSError:
@@ -509,13 +517,13 @@ def upload():
     try:
         for selected_preset in presets_to_process:
             job_id = uuid.uuid4().hex[:10]
-            source = UPLOADS / f"{job_id}_{safe_name}"
-            shutil.copy2(original_source, source)
+            source = original_source
             output_label = compression if operation == "compress" else selected_preset
             output = CONVERTED / f"{job_id}_{Path(safe_name).stem}_{output_label}.mp4"
             with lock:
                 jobs[job_id] = {
-                    "id": job_id, "filename": safe_name, "size": round(source.stat().st_size / (1024 * 1024), 2),
+                    "id": job_id, "group_id": upload_id, "source_file": source.name,
+                    "filename": safe_name, "size": round(source.stat().st_size / (1024 * 1024), 2),
                     "preset": selected_preset, "operation": operation, "compression": compression if operation == "compress" else "",
                     "target_size_mb": target_size_mb if compression == "target" else 0,
                     "status": "Queued", "progress": 0,
@@ -538,9 +546,6 @@ def upload():
             for path in UPLOADS.glob(f"{snapshot['id']}_*"):
                 path.unlink(missing_ok=True)
         return jsonify(error="The server could not prepare all requested output jobs. Please try again."), 507
-    finally:
-        original_source.unlink(missing_ok=True)
-
     return jsonify({**job_snapshots[0], "jobs": job_snapshots}), 201
 
 
@@ -571,8 +576,12 @@ def cancel_job(job_id):
         job["progress"] = 0
     if process and process.poll() is None:
         process.terminate()
-    for path in UPLOADS.glob(f"{job_id}_*"):
-        path.unlink(missing_ok=True)
+    else:
+        with lock:
+            group_id = job.get("group_id")
+            active_siblings = any(j.get("group_id") == group_id and j.get("status") in ("Queued", "Processing") for other_id, j in jobs.items() if other_id != job_id)
+        if not active_siblings and job.get("source_file"):
+            (UPLOADS / Path(job["source_file"]).name).unlink(missing_ok=True)
     for path in CONVERTED.glob(f"{job_id}_*"):
         path.unlink(missing_ok=True)
     return jsonify(message="Job cancelled.", id=job_id)
@@ -593,11 +602,12 @@ def delete_job(job_id):
         jobs.pop(job_id, None)
         created.pop(job_id, None)
         output_name = job.get("output", "")
+        group_id = job.get("group_id")
+        active_siblings = any(j.get("group_id") == group_id and j.get("status") in ("Queued", "Processing") for j in jobs.values())
 
     # File names are generated with the job ID prefix; never accept paths from the client.
-    for path in UPLOADS.glob(f"{job_id}_*"):
-        if path.is_file():
-            path.unlink(missing_ok=True)
+    if not active_siblings and job.get("source_file"):
+        (UPLOADS / Path(job["source_file"]).name).unlink(missing_ok=True)
     if output_name:
         (CONVERTED / Path(output_name).name).unlink(missing_ok=True)
     for path in CONVERTED.glob(f"{job_id}_*"):
