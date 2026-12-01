@@ -25,3 +25,6 @@ Changes in this branch only. Production main is not modified.
 - Added API smoke/security tests and CI test step.
 - Added draft Privacy Policy and Terms pages.
 - These draft changes need browser and real-media testing; they are not production-ready or deployed.
+
+- Added direct skip-intro control and changed the cinematic video asset to direct streaming with metadata preload instead of full-asset Blob buffering.
+- Added canonical/description/Open Graph metadata and sitemap/robots files.
