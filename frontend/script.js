@@ -5,6 +5,18 @@ import { Sound } from './js/sound.js';
 const pages = ["library", "upload", "queue", "presets", "settings"];
 const jobs = new Map();
 const $ = (id) => document.getElementById(id);
+const OWNER_KEY_STORAGE = "mediatranscode-owner-key";
+function getOwnerKey() {
+  let key = sessionStorage.getItem(OWNER_KEY_STORAGE);
+  if (!key) {
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    key = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+    sessionStorage.setItem(OWNER_KEY_STORAGE, key);
+  }
+  return key;
+}
+const ownerKey = getOwnerKey();
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
 const icon = (name, cls = "ico") => `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 
@@ -85,7 +97,7 @@ function renderJobs() {
       <div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div>
       <span class="status ${esc(job.status)}">${esc(job.status)}</span>
       <span class="video-meta"> · ${esc(job.operation === "compress" ? "Compression · " + (job.compression || "Balanced") : job.preset)}</span>
-      ${job.status === "Done" ? `<p><a class="job-link" href="${esc(apiUrl("/api/download/" + job.id))}">Download MP4</a></p><p class="video-meta">Output: ${readableSize(job.output_size || 0)} · ${job.saved_percent >= 0 ? job.saved_percent : 0}% size change</p>` : ""}
+      ${job.status === "Done" ? `<p><a class="job-link" href="${esc(apiUrl("/api/download/" + job.id + "?owner_key=" + encodeURIComponent(ownerKey)))}">Download MP4</a></p><p class="video-meta">Output: ${readableSize(job.output_size || 0)} · ${job.saved_percent >= 0 ? (job.saved_percent + "% smaller") : (Math.abs(job.saved_percent) + "% larger")}</p>` : ""}
       ${job.status === "Processing" ? "" : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete video</button>`}
       ${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}
     </article>`).join("") : list.length
@@ -95,7 +107,7 @@ function renderJobs() {
   $("queue-list").innerHTML = list.length ? list.map(job => `
     <article class="queue-card">
       <div class="queue-icon">${icon("play")}</div><div class="queue-info"><h4>${esc(job.filename)}</h4><p>${esc(job.operation === "compress" ? "Compress · " + (job.compression || "Balanced") : job.preset + " MP4")} · ${readableSize(job.size)}</p><div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div><span class="status ${esc(job.status)}">${esc(job.status)}</span>${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}</div>
-      <div class="queue-right"><b>${job.progress}%</b><p>${job.status === "Done" ? `<a class="job-link" href="${esc(apiUrl("/api/download/" + job.id))}">Download</a>` : ""}</p>${job.status === "Processing" ? "" : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete</button>`}</div>
+      <div class="queue-right"><b>${job.progress}%</b><p>${job.status === "Done" ? `<a class="job-link" href="${esc(apiUrl("/api/download/" + job.id + "?owner_key=" + encodeURIComponent(ownerKey)))}">Download</a>` : ""}</p>${job.status === "Processing" ? "" : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete</button>`}</div>
     </article>`).join("") : `<div class="empty-state compact">${icon("clock", "empty-icon")}<h3>No active conversions</h3><p>When you upload a clip, its progress will appear here.</p><button class="primary" data-go="upload">Upload a clip</button></div>`;
 }
 
@@ -111,7 +123,7 @@ document.addEventListener("click", async event => {
   button.disabled = true;
   button.textContent = "Deleting...";
   try {
-    await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, {method: "DELETE"});
+    await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, {method: "DELETE", headers: {"X-Owner-Key": ownerKey}});
     jobs.delete(jobId);
     renderJobs();
     toast("Video and its files were deleted.");
@@ -166,6 +178,7 @@ $("upload-form").addEventListener("submit", async event => {
   const operation = $("operation").value;
   const form = new FormData();
   form.append("video", file);
+  form.append("owner_key", ownerKey);
   form.append("preset", $("preset").value);
   form.append("operation", $("operation").value);
   form.append("compression", $("compression").value);
@@ -198,7 +211,7 @@ async function pollJobs() {
   polling = true;
   try {
     const started = Date.now();
-    const latest = await apiJson("/api/jobs");
+    const latest = await apiJson("/api/jobs?owner_key=" + encodeURIComponent(ownerKey));
     // A restarted server forgets its queue; don't leave those jobs spinning forever.
     // (Only judge jobs that existed before this poll began; a poll that started earlier can't list them.)
     const known = new Set(latest.map(job => job.id));
