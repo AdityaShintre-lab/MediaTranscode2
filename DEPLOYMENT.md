@@ -47,7 +47,10 @@ language, set **Health Check Path** to `/api/health`, and add the environment va
 | `CORS_ORIGINS` | `https://your-project.vercel.app` | **Yes** | Websites allowed to call the API. Comma-separate several, e.g. a custom domain too. Scheme and host only, no path. |
 | `SERVE_FRONTEND` | `0` | Set by `render.yaml` | API only; the frontend is on Vercel. |
 | `MAX_CONCURRENT_JOBS` | `1` | Set by `render.yaml` | How many FFmpeg conversions run at once. Others wait as "Queued". |
-| `CLEANUP_AFTER_HOURS` | `6` | Set by `render.yaml` | Deletes each source upload after conversion, and finished files and jobs after this many hours. `0` disables it. |
+| `MAX_ACTIVE_JOBS` | `20` | Default | Maximum queued + processing jobs across all visitors. |
+| `MAX_VIDEO_DURATION_SECONDS` | `3600` | Default | Maximum accepted video duration (one hour). |
+| `TRUST_PROXY` | `1` | Set by `render.yaml` | Trust one reverse-proxy hop so per-IP upload limits use the client IP on Render. |
+| `CLEANUP_AFTER_HOURS` | `6` | Set by `render.yaml` | Deletes finished files and jobs after this many hours. Source uploads are deleted once all outputs from that upload finish. `0` disables expiry cleanup. |
 | `DATA_DIR` | e.g. `/data` | Optional | Only if you attach a persistent disk; set it to the disk's mount path. |
 | `PORT` | (leave alone) | Provided by Render | The Docker command binds to it automatically. |
 
@@ -79,13 +82,24 @@ wildcard that matches one hostname label, e.g. `https://mediatranscode2-*.vercel
 prefix; allowing all of `*.vercel.app` would let anyone's Vercel site call your backend. A bare `*` allows
 every website and is not recommended.
 
-## 4. Check that it works
+## 4. Session privacy and storage limits
+
+Each browser creates a random owner key and sends it with upload, list, download, cancel and delete requests.
+The server stores only a SHA-256 hash of that key in the in-memory job record. A different browser session
+cannot list or operate on that job. Clearing browser site data or using a different browser profile means
+the original session key is lost, so its jobs cannot be recovered by that browser.
+
+This is session-level isolation, not a full user-account system. There is no email login, password reset,
+cross-device history, permanent database, or durable cloud object storage in this draft. Render restarts,
+deploys and free-instance spin-down can remove active jobs and files. Do not promise permanent storage.
+
+## 5. Check that it works
 
 1. Open your Vercel site, go to **Upload Clip**, choose a small MP4, pick a preset and press **Start conversion**.
 2. On a sleeping free instance the first attempt may show "starting up". Wait a minute and retry.
 3. Open DevTools → Network: the requests should go to your `onrender.com` address and return JSON.
 
-## Troubleshooting
+## 6. Troubleshooting
 
 | What you see | Cause and fix |
 | --- | --- |
