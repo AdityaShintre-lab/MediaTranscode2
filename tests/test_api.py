@@ -1,0 +1,63 @@
+import io
+import unittest
+
+from backend.app import app, OWNER_KEY_MIN_LENGTH
+
+
+class MediaTranscodeAPITests(unittest.TestCase):
+    def setUp(self):
+        self.client = app.test_client()
+        self.owner_key = "a" * OWNER_KEY_MIN_LENGTH
+
+    def test_health_endpoint(self):
+        response = self.client.get("/api/health")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["status"], "ok")
+
+    def test_jobs_requires_owner_key(self):
+        response = self.client.get("/api/jobs")
+        self.assertEqual(response.status_code, 401)
+
+    def test_jobs_returns_empty_for_new_owner(self):
+        response = self.client.get("/api/jobs", query_string={"owner_key": self.owner_key})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json, [])
+
+    def test_upload_rejects_missing_owner_key(self):
+        response = self.client.post("/api/upload", data={"video": (io.BytesIO(b"not video"), "clip.mp4")})
+        self.assertEqual(response.status_code, 400)
+
+    def test_upload_rejects_unsupported_extension(self):
+        response = self.client.post(
+            "/api/upload",
+            data={"owner_key": self.owner_key, "video": (io.BytesIO(b"not video"), "payload.exe")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Only MP4", response.json["error"])
+
+    def test_cors_preflight_for_delete(self):
+        response = self.client.options(
+            "/api/jobs/example",
+            headers={
+                "Origin": "https://mediatranscode.vercel.app",
+                "Access-Control-Request-Method": "DELETE",
+                "Access-Control-Request-Headers": "content-type,x-owner-key",
+            },
+        )
+        self.assertEqual(response.status_code, 204)
+        self.assertIn("DELETE", response.headers["Access-Control-Allow-Methods"])
+
+    def test_cors_rejects_unknown_origin(self):
+        response = self.client.options(
+            "/api/jobs/example",
+            headers={
+                "Origin": "https://untrusted.example",
+                "Access-Control-Request-Method": "DELETE",
+            },
+        )
+        self.assertEqual(response.status_code, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()
