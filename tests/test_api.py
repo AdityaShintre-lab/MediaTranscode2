@@ -4,7 +4,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from backend.app import app, OWNER_KEY_MIN_LENGTH, jobs, created, lock, owner_key_hash, video_info, convert
+from backend.app import (
+    app, OWNER_KEY_MIN_LENGTH, jobs, created, lock, owner_key_hash,
+    video_info, convert, source_refcounts, release_source_reference, validate_output,
+)
 
 
 class MediaTranscodeAPITests(unittest.TestCase):
@@ -78,6 +81,73 @@ class MediaTranscodeAPITests(unittest.TestCase):
             for path in (source, output):
                 if os.path.exists(path):
                     os.remove(path)
+
+    def test_video_probe_accounts_for_rotation_and_hdr(self):
+        fake_result = type("Result", (), {
+            "stdout": (
+                '{"streams":[{"codec_type":"video","width":1920,"height":1080,'
+                '"color_transfer":"smpte2084","side_data_list":[{"rotation":90}]}],'
+                '"format":{"duration":"3"}}'
+            )
+        })()
+        with patch("backend.app.subprocess.run", return_value=fake_result):
+            details = video_info("rotated.mp4")
+        self.assertEqual((details["width"], details["height"]), (1080, 1920))
+        self.assertTrue(details["is_hdr"])
+        self.assertEqual(details["rotation"], 90)
+
+    def test_source_reference_deletes_only_after_last_worker(self):
+        import os
+        source = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False).name
+        from pathlib import Path
+        path = Path(source)
+        try:
+            with lock:
+                source_refcounts[path.name] = 2
+            release_source_reference(path)
+            self.assertTrue(path.exists())
+            with lock:
+                self.assertEqual(source_refcounts[path.name], 1)
+            release_source_reference(path)
+            self.assertFalse(path.exists())
+            with lock:
+                self.assertNotIn(path.name, source_refcounts)
+        finally:
+            with lock:
+                source_refcounts.pop(path.name, None)
+            if path.exists():
+                os.remove(path)
+
+    def test_output_validation_rejects_duration_mismatch(self):
+        import os
+        output = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False).name
+        try:
+            with patch("backend.app.video_info", return_value={
+                "duration": 10, "width": 640, "height": 360,
+            }):
+                problem = validate_output(
+                    __import__("pathlib").Path(output),
+                    {"duration": 20},
+                )
+            self.assertEqual(problem, "duration mismatch")
+        finally:
+            os.remove(output)
+
+    def test_output_validation_accepts_valid_even_dimensions(self):
+        import os
+        from pathlib import Path
+        output = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False).name
+        try:
+            with patch("backend.app.video_info", return_value={
+                "duration": 2.0, "width": 640, "height": 360,
+            }):
+                problem = validate_output(
+                    Path(output),
+                    {"duration": 2.0},
+                )
+            self.assertIsNone(problem)
+        finally:
+            os.remove(output)
 
     def test_jobs_requires_owner_key(self):
         response = self.client.get("/api/jobs")
