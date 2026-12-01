@@ -21,4 +21,4 @@ jobs:
       - name: Check Python syntax
         run: python -m py_compile backend/app.py
       - name: Check JavaScript syntax
-        run: node --check frontend/script.js
+        run: node --input-type=module --check < frontend/script.js
