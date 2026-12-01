@@ -171,9 +171,20 @@ def add_cors_headers(response):
     return response
 
 
+def input_demuxer(path):
+    """Force an expected container format; never let FFmpeg auto-select playlist demuxers."""
+    extension = Path(path).suffix.lower()
+    if extension in (".mp4", ".mov"):
+        return "mov"
+    if extension == ".mkv":
+        return "matroska"
+    raise ValueError("Only MP4, MOV and MKV files are supported.")
+
+
 def video_info(path):
     command = [
-        "ffprobe", "-v", "error", "-show_entries",
+        "ffprobe", "-v", "error", "-protocol_whitelist", "file",
+        "-f", input_demuxer(path), "-show_entries",
         "format=duration:stream=codec_type,width,height", "-of", "json", str(path)
     ]
     result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=30)
@@ -320,7 +331,10 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         with lock:
             jobs[job_id]["enhancement_applied"] = enhancement_applied
 
-        command_prefix = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(source)]
+        command_prefix = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-protocol_whitelist", "file", "-f", input_demuxer(source), "-i", str(source)
+        ]
         if video_filters:
             command_prefix += ["-vf", video_filters]
         command_prefix += ["-c:a", "aac", "-b:a", "128k" if operation == "compress" else "192k"]
@@ -335,14 +349,14 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         encoder_attempts = []
         if operation == "compress":
             if target_video_bitrate:
-                encoder_args = ["-c:v", "libx264", "-preset", encode_preset, "-b:v", str(target_video_bitrate), "-maxrate", str(int(target_video_bitrate * 1.25)), "-bufsize", str(int(target_video_bitrate * 2))]
+                encoder_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", encode_preset, "-b:v", str(target_video_bitrate), "-maxrate", str(int(target_video_bitrate * 1.25)), "-bufsize", str(int(target_video_bitrate * 2))]
             else:
-                encoder_args = ["-c:v", "libx264", "-preset", encode_preset, "-crf", crf]
+                encoder_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", encode_preset, "-crf", crf]
             encoder_attempts.append(("libx264", encoder_args))
         else:
             if os.name == "nt":
                 encoder_attempts.append(("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "20"]))
-            encoder_attempts.append(("libx264", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]))
+            encoder_attempts.append(("libx264", ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18"]))
 
         last_notes = deque(maxlen=8)
         for index, (encoder_name, encoder_args) in enumerate(encoder_attempts):
@@ -436,6 +450,7 @@ def purge_old_files():
     cutoff = time.time() - CLEANUP_AFTER_HOURS * 3600
     with lock:
         active = {i for i, j in jobs.items() if j["status"] in ("Queued", "Processing")}
+        active_groups = {jobs[i].get("group_id", i) for i in active}
         for job_id in [i for i in jobs if i not in active and created.get(i, 0) < cutoff]:
             jobs.pop(job_id, None)
             created.pop(job_id, None)
@@ -443,7 +458,7 @@ def purge_old_files():
         for path in folder.iterdir():
             try:
                 busy = any(path.name.startswith(f"{i}_") for i in active) or any(
-                    path.name.startswith(f"{jobs[i].get('group_id', i)}_") for i in active if i in jobs
+                    path.name.startswith(f"{group_id}_") for group_id in active_groups
                 )
                 if path.is_file() and not busy and path.stat().st_mtime < cutoff:
                     path.unlink(missing_ok=True)
