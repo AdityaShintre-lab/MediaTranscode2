@@ -41,7 +41,7 @@ Production branch: main (protected by workflow; do not modify)
 - [x] Stream intro video instead of buffering entire file into a Blob
 - [ ] Mobile/responsive review
 - [ ] Video preview and metadata
-- [ ] Queue/library controls and clear states
+- [x] Queue/library controls and clear states (delete/cancel, progress and results)
 - [ ] Accessibility checks
 
 ## Phase 5 — Product infrastructure (later)
