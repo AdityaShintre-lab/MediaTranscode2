@@ -1,7 +1,10 @@
 import io
+import threading
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from backend.app import app, OWNER_KEY_MIN_LENGTH, jobs, created, lock, owner_key_hash
+from backend.app import app, OWNER_KEY_MIN_LENGTH, jobs, created, lock, owner_key_hash, video_info, convert
 
 
 class MediaTranscodeAPITests(unittest.TestCase):
@@ -13,6 +16,68 @@ class MediaTranscodeAPITests(unittest.TestCase):
         response = self.client.get("/api/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["status"], "ok")
+
+    def test_video_probe_forces_container_and_file_protocol(self):
+        fake_result = type("Result", (), {"stdout": '{"streams":[{"codec_type":"video","width":640,"height":360}],"format":{"duration":"2"}}'})()
+        with patch("backend.app.subprocess.run", return_value=fake_result) as run:
+            details = video_info("sample.mp4")
+        self.assertEqual(details["width"], 640)
+        command = run.call_args.args[0]
+        self.assertIn("-protocol_whitelist", command)
+        self.assertIn("file", command)
+        self.assertEqual(command[command.index("-f") + 1], "mov")
+
+    def test_cancel_during_probe_is_not_overwritten_by_success(self):
+        job_id = "test-cancel-probe"
+        source = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False).name
+        output = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False).name
+        import os
+        os.remove(output)
+        entered_probe = threading.Event()
+        finish_probe = threading.Event()
+
+        with lock:
+            jobs[job_id] = {
+                "id": job_id, "owner_hash": owner_key_hash(self.owner_key),
+                "status": "Processing", "progress": 0, "size": 1,
+                "group_id": "test-cancel-group", "source_file": source,
+            }
+            created[job_id] = 0
+
+        def slow_probe(_path):
+            entered_probe.set()
+            finish_probe.wait(timeout=5)
+            return {"duration": 2, "width": 640, "height": 360, "resolution": "640 × 360"}
+
+        worker = threading.Thread(
+            target=convert,
+            args=(job_id, source, output, "480p"),
+        )
+        try:
+            with patch("backend.app.video_info", side_effect=slow_probe):
+                worker.start()
+                self.assertTrue(entered_probe.wait(timeout=3))
+                response = self.client.post(
+                    f"/api/jobs/{job_id}/cancel",
+                    headers={"X-Owner-Key": self.owner_key},
+                )
+                self.assertEqual(response.status_code, 200)
+                finish_probe.set()
+                worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+            with lock:
+                self.assertEqual(jobs[job_id]["status"], "Cancelled")
+            self.assertFalse(os.path.exists(output))
+        finally:
+            finish_probe.set()
+            if worker.is_alive():
+                worker.join(timeout=5)
+            with lock:
+                jobs.pop(job_id, None)
+                created.pop(job_id, None)
+            for path in (source, output):
+                if os.path.exists(path):
+                    os.remove(path)
 
     def test_jobs_requires_owner_key(self):
         response = self.client.get("/api/jobs")
