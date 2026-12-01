@@ -23,7 +23,9 @@ Do not deploy this branch to production until the user explicitly approves.
 - [ ] Delete completed/failed/cancelled jobs
 - [ ] Output size comparison (smaller and larger outputs)
 - [ ] Invalid file, unsupported extension, malformed file, over-limit file
-- [ ] CORS preflight for DELETE/cancel/download owner headers
+- [ ] CORS preflight for DELETE/cancel/download/list owner headers
+- [ ] Job-list owner token is sent in X-Owner-Key header, never in URL
+- [ ] Queue capacity rejects a multi-output upload atomically when all outputs cannot fit
 - [ ] Two separate browser sessions cannot see, download or delete each other's jobs
 - [ ] Refresh/restart behavior and file expiration messages
 
