@@ -235,7 +235,14 @@ def run_ffmpeg(command, job_id, total_duration):
     )
     notes = deque(maxlen=8)
     with lock:
-        active_processes[job_id] = process
+        job = jobs.get(job_id)
+        if not job or job.get("status") == "Cancelled":
+            process.terminate()
+        else:
+            active_processes[job_id] = process
+    if process.poll() is None and (not job or job.get("status") == "Cancelled"):
+        process.wait(timeout=5)
+        return process.returncode, deque(["Job was cancelled before FFmpeg started."])
     timeout_seconds = max(180, total_duration / 1_000_000 * 2 + 120)
     timed_out = threading.Event()
     def kill_if_timed_out():
@@ -405,7 +412,8 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                        output_size=output_size_mb, size_change_percent=size_change_percent)
     except FileNotFoundError:
         with lock:
-            jobs[job_id].update(status="Failed", error="FFmpeg/FFprobe not found. Install FFmpeg and add it to PATH.")
+            if job_id in jobs and jobs[job_id].get("status") != "Cancelled":
+                jobs[job_id].update(status="Failed", error="FFmpeg/FFprobe not found. Install FFmpeg and add it to PATH.")
     except Exception as error:
         app.logger.exception("Video processing failed for job %s", job_id)
         with lock:
