@@ -14,11 +14,16 @@ Last updated: 2026-12-02
 ## Current project goals
 Build a reliable, privacy-conscious video conversion and compression service, eventually suitable for real users and monetization—not just an OJT demo.
 
-## Existing capabilities (based on project history; verify against current source before modifying)
+## Existing capabilities (verified on the draft branch as of 2026-12-02)
 - Upload videos (MP4/MOV/MKV; configured upload limit previously 500 MB)
 - Convert to MP4 at preset resolutions (1080p/720p/480p)
 - Background conversion/jobs with status
 - Optional enhancement/sharpening during upscaling
+- Draft compressor (Light/Balanced/Strong and approximate target size)
+- Draft multi-quality conversion in a single upload
+- Draft session-owner token checks for job list/download/delete
+- Draft cancellation, bounded queue, upload rate limit, FFprobe validation and processing timeout
+- Draft Privacy/Terms pages, sitemap/robots, skip-intro option, streamed cinematic video
 - Library/Queue interface and file download/delete controls
 - Cinematic landing/intro experience
 
