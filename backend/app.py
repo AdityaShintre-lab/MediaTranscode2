@@ -42,6 +42,7 @@ def env_number(name, default, cast=int):
 #                       jobs after that many hours, and delete each source upload once converted.
 SERVE_FRONTEND = os.environ.get("SERVE_FRONTEND", "1") != "0"
 MAX_CONCURRENT_JOBS = max(1, env_number("MAX_CONCURRENT_JOBS", 2))
+MAX_ACTIVE_JOBS = max(MAX_CONCURRENT_JOBS, env_number("MAX_ACTIVE_JOBS", 20))
 JOB_EXECUTOR = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_JOBS, thread_name_prefix="transcode")
 CLEANUP_AFTER_HOURS = env_number("CLEANUP_AFTER_HOURS", 0, float)
 
@@ -478,6 +479,10 @@ def upload():
         return jsonify(error="Your browser session key is missing. Refresh the page and try again."), 400
     if not upload_rate_allowed(request.remote_addr or "unknown"):
         return jsonify(error="Too many uploads from this connection. Please wait 10 minutes before trying again."), 429
+    with lock:
+        active_count = sum(1 for job in jobs.values() if job["status"] in ("Queued", "Processing"))
+    if active_count >= MAX_ACTIVE_JOBS:
+        return jsonify(error="The conversion queue is full right now. Please wait for a job to finish and try again."), 429
     if not video or not video.filename:
         return jsonify(error="Choose a video first."), 400
     if preset not in PRESETS or any(p not in PRESETS for p in selected_presets):
