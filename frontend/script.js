@@ -238,6 +238,12 @@ $("upload-form").addEventListener("submit", async event => {
   const file = fileInput.files[0];
   if (!file) return $("form-message").textContent = "Please choose a video file.";
   if (file.size > 500 * 1024 * 1024) return $("form-message").textContent = "This file is larger than 500 MB.";
+  const operation = $("operation").value;
+  const qualities = selectedQuality();
+  if (operation === "convert" && qualities.length === 0) {
+    $("form-message").textContent = "Select at least one output quality.";
+    return;
+  }
   $("upload-button").disabled = true;
   $("upload-button").textContent = "Uploading...";
   $("cancel-upload").hidden = false;
@@ -245,17 +251,9 @@ $("upload-form").addEventListener("submit", async event => {
   $("upload-progress").value = 0;
   $("form-message").textContent = "Uploading your video...";
   
-  const operation = $("operation").value;
   const form = new FormData();
   form.append("video", file);
   form.append("owner_key", ownerKey);
-  const qualities = selectedQuality();
-  if (operation === "convert" && qualities.length === 0) {
-    $("form-message").textContent = "Select at least one output quality.";
-    $("upload-button").disabled = false;
-    updateOperationControls();
-    return;
-  }
   form.append("preset", qualities[0] || "720p");
   form.append("presets", qualities.join(","));
   form.append("operation", $("operation").value);
