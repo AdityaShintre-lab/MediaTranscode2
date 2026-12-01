@@ -65,6 +65,24 @@ class MediaTranscodeAPITests(unittest.TestCase):
                 jobs.pop(fake_id, None)
                 created.pop(fake_id, None)
 
+    def test_owner_can_cancel_queued_job(self):
+        fake_id = "test-cancel-job"
+        with lock:
+            jobs[fake_id] = {
+                "id": fake_id, "group_id": "test-group", "owner_hash": owner_key_hash(self.owner_key),
+                "status": "Queued", "progress": 0,
+            }
+            created[fake_id] = 0
+        try:
+            response = self.client.post(f"/api/jobs/{fake_id}/cancel", headers={"X-Owner-Key": self.owner_key})
+            self.assertEqual(response.status_code, 200)
+            with lock:
+                self.assertEqual(jobs[fake_id]["status"], "Cancelled")
+        finally:
+            with lock:
+                jobs.pop(fake_id, None)
+                created.pop(fake_id, None)
+
     def test_cors_rejects_unknown_origin(self):
         response = self.client.options(
             "/api/jobs/example",
