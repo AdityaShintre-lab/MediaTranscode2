@@ -84,7 +84,7 @@ function renderJobs() {
       <div class="video-meta">${readableSize(job.size)} · ${esc(job.resolution || "Video")}</div>
       <div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div>
       <span class="status ${esc(job.status)}">${esc(job.status)}</span>
-      <span class="video-meta"> · ${esc(job.preset)}</span>
+      <span class="video-meta"> · ${esc(job.operation === "compress" ? "Compression · " + (job.compression || "Balanced") : job.preset)}</span>
       ${job.status === "Done" ? `<p><a class="job-link" href="${esc(apiUrl("/api/download/" + job.id))}">Download MP4</a></p>` : ""}
       ${job.status === "Processing" ? "" : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete video</button>`}
       ${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}
@@ -94,7 +94,7 @@ function renderJobs() {
 
   $("queue-list").innerHTML = list.length ? list.map(job => `
     <article class="queue-card">
-      <div class="queue-icon">${icon("play")}</div><div class="queue-info"><h4>${esc(job.filename)}</h4><p>${esc(job.preset)} MP4 · ${readableSize(job.size)}</p><div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div><span class="status ${esc(job.status)}">${esc(job.status)}</span>${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}</div>
+      <div class="queue-icon">${icon("play")}</div><div class="queue-info"><h4>${esc(job.filename)}</h4><p>${esc(job.operation === "compress" ? "Compress · " + (job.compression || "Balanced") : job.preset + " MP4")} · ${readableSize(job.size)}</p><div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div><span class="status ${esc(job.status)}">${esc(job.status)}</span>${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}</div>
       <div class="queue-right"><b>${job.progress}%</b><p>${job.status === "Done" ? `<a class="job-link" href="${esc(apiUrl("/api/download/" + job.id))}">Download</a>` : ""}</p>${job.status === "Processing" ? "" : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete</button>`}</div>
     </article>`).join("") : `<div class="empty-state compact">${icon("clock", "empty-icon")}<h3>No active conversions</h3><p>When you upload a clip, its progress will appear here.</p><button class="primary" data-go="upload">Upload a clip</button></div>`;
 }
@@ -142,6 +142,19 @@ fileInput.addEventListener("change", () => {
   }
 }));
 
+const operationSelect = $("operation");
+const compressionSelect = $("compression");
+function updateOperationControls() {
+  const isCompress = operationSelect.value === "compress";
+  $("conversion-controls").hidden = isCompress;
+  $("compression-controls").hidden = !isCompress;
+  $("target-size-field").hidden = compressionSelect.value !== "target";
+  $("upload-button").textContent = isCompress ? "Start compression" : "Start conversion";
+}
+operationSelect.addEventListener("change", updateOperationControls);
+compressionSelect.addEventListener("change", updateOperationControls);
+updateOperationControls();
+
 $("upload-form").addEventListener("submit", async event => {
   event.preventDefault();
   const file = fileInput.files[0];
@@ -150,9 +163,13 @@ $("upload-form").addEventListener("submit", async event => {
   $("upload-button").disabled = true;
   $("upload-button").textContent = "Uploading...";
   $("form-message").textContent = "Uploading your video...";
+  const operation = $("operation").value;
   const form = new FormData();
   form.append("video", file);
   form.append("preset", $("preset").value);
+  form.append("operation", $("operation").value);
+  form.append("compression", $("compression").value);
+  form.append("target_size_mb", $("target-size-mb").value);
   form.append("enhance", $("enhance-sharpness").checked ? "true" : "false");
   try {
     const result = await apiJson("/api/upload", {method:"POST", body:form});
@@ -161,7 +178,7 @@ $("upload-form").addEventListener("submit", async event => {
     renderJobs();
     $("upload-form").reset();
     $("file-picked").textContent = "";
-    $("form-message").textContent = "Upload complete. Conversion has started.";
+    $("form-message").textContent = operation === "compress" ? "Upload complete. Compression has started." : "Upload complete. Conversion has started.";
     toast("Your video has been added to the queue.");
     showPage("queue");
     pollJobs();
@@ -169,7 +186,7 @@ $("upload-form").addEventListener("submit", async event => {
     $("form-message").textContent = error.message;
   } finally {
     $("upload-button").disabled = false;
-    $("upload-button").textContent = "Start conversion";
+    $("upload-button").textContent = operation === "compress" ? "Start compression" : "Start conversion";
   }
 });
 
