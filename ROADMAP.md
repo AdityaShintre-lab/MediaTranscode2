@@ -37,8 +37,8 @@ Production branch: main (protected by workflow; do not modify)
 - [ ] Durable file storage (object-storage design)
 
 ## Phase 4 — UX and performance
-- [ ] Skip intro / direct-to-tool path
-- [ ] Optimize or defer large intro assets
+- [x] Skip intro / direct-to-tool path
+- [x] Stream intro video instead of buffering entire file into a Blob
 - [ ] Mobile/responsive review
 - [ ] Video preview and metadata
 - [ ] Queue/library controls and clear states
