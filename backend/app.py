@@ -584,7 +584,7 @@ def upload():
 
 @app.get("/api/jobs")
 def get_jobs():
-    owner_key = request.args.get("owner_key", "")
+    owner_key = request.headers.get("X-Owner-Key", "")
     if len(owner_key) < OWNER_KEY_MIN_LENGTH:
         return jsonify(error="A valid browser session key is required."), 401
     key_hash = owner_key_hash(owner_key)
