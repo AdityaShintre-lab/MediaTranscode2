@@ -155,6 +155,7 @@ fileInput.addEventListener("change", () => {
 }));
 
 const operationSelect = $("operation");
+const selectedQuality = () => [...document.querySelectorAll('input[name="quality"]:checked')].map(input => input.value);
 const compressionSelect = $("compression");
 function updateOperationControls() {
   const isCompress = operationSelect.value === "compress";
@@ -179,15 +180,26 @@ $("upload-form").addEventListener("submit", async event => {
   const form = new FormData();
   form.append("video", file);
   form.append("owner_key", ownerKey);
-  form.append("preset", $("preset").value);
+  const qualities = selectedQuality();
+  if (operation === "convert" && qualities.length === 0) {
+    $("form-message").textContent = "Select at least one output quality.";
+    $("upload-button").disabled = false;
+    updateOperationControls();
+    return;
+  }
+  form.append("preset", qualities[0] || "720p");
+  form.append("presets", qualities.join(","));
   form.append("operation", $("operation").value);
   form.append("compression", $("compression").value);
   form.append("target_size_mb", $("target-size-mb").value);
   form.append("enhance", $("enhance-sharpness").checked ? "true" : "false");
   try {
     const result = await apiJson("/api/upload", {method:"POST", body:form});
-    result.localAdded = Date.now();
-    jobs.set(result.id, result);
+    const createdJobs = result.jobs || [result];
+    createdJobs.forEach(job => {
+      job.localAdded = Date.now();
+      jobs.set(job.id, job);
+    });
     renderJobs();
     $("upload-form").reset();
     updateOperationControls();
