@@ -191,13 +191,28 @@ def run_ffmpeg(command, job_id, total_duration):
     return process.wait(), notes
 
 
-def convert(job_id, source, output, preset, enhance=False):
+def convert(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0):
     with lock:
         jobs[job_id]["status"] = "Processing"
     try:
         info = video_info(source)
-        video_filters = PRESETS[preset][1]
+        video_filters = PRESETS[preset][1] if operation == "convert" else None
         enhancement_applied = False
+        compression_settings = {"light": ("24", "veryfast"), "balanced": ("28", "veryfast"), "strong": ("32", "veryfast")}
+        target_video_bitrate = None
+        if operation == "compress":
+            if compression in compression_settings:
+                crf, encode_preset = compression_settings[compression]
+            elif compression == "target":
+                if not target_size_mb or target_size_mb <= 0:
+                    raise ValueError("Enter a target file size greater than zero.")
+                total_bitrate = int(target_size_mb * 1024 * 1024 * 8 / max(info["duration"], 1))
+                target_video_bitrate = max(100_000, total_bitrate - 128_000)
+                crf, encode_preset = None, "veryfast"
+            else:
+                raise ValueError("Choose a valid compression mode.")
+        else:
+            crf, encode_preset = "18", "veryfast"
         if enhance and info["width"] and info["height"]:
             target_width, target_height, scale_factor = enhanced_output_size(
                 info["width"], info["height"], preset
@@ -222,11 +237,10 @@ def convert(job_id, source, output, preset, enhance=False):
         with lock:
             jobs[job_id]["enhancement_applied"] = enhancement_applied
 
-        command_prefix = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(source), "-vf", video_filters,
-            "-c:a", "aac", "-b:a", "192k"
-        ]
+        command_prefix = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(source)]
+        if video_filters:
+            command_prefix += ["-vf", video_filters]
+        command_prefix += ["-c:a", "aac", "-b:a", "128k" if operation == "compress" else "192k"]
         command_suffix = [
             "-movflags", "+faststart",
             "-progress", "pipe:1", "-nostats", str(output)
@@ -236,9 +250,16 @@ def convert(job_id, source, output, preset, enhance=False):
         # Native Windows builds may have Intel Quick Sync. Try it first, but always
         # retry with the portable CPU encoder if the driver/device is unavailable.
         encoder_attempts = []
-        if os.name == "nt":
-            encoder_attempts.append(("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "20"]))
-        encoder_attempts.append(("libx264", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]))
+        if operation == "compress":
+            if target_video_bitrate:
+                encoder_args = ["-c:v", "libx264", "-preset", encode_preset, "-b:v", str(target_video_bitrate), "-maxrate", str(int(target_video_bitrate * 1.25)), "-bufsize", str(int(target_video_bitrate * 2))]
+            else:
+                encoder_args = ["-c:v", "libx264", "-preset", encode_preset, "-crf", crf]
+            encoder_attempts.append(("libx264", encoder_args))
+        else:
+            if os.name == "nt":
+                encoder_attempts.append(("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "20"]))
+            encoder_attempts.append(("libx264", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]))
 
         last_notes = deque(maxlen=8)
         for index, (encoder_name, encoder_args) in enumerate(encoder_attempts):
@@ -273,7 +294,7 @@ def convert(job_id, source, output, preset, enhance=False):
             jobs[job_id].update(status="Failed", error=str(error))
 
 
-def run_job(job_id, source, output, preset, enhance=False):
+def run_job(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0):
     # Waits for a free slot (the job shows as "Queued" meanwhile), then converts.
     with slots:
         with lock:
@@ -282,7 +303,7 @@ def run_job(job_id, source, output, preset, enhance=False):
                 return
             jobs[job_id]["status"] = "Processing"
         try:
-            convert(job_id, source, output, preset, enhance)
+            convert(job_id, source, output, preset, enhance, operation, compression, target_size_mb)
         finally:
             with lock:
                 finished = jobs[job_id]["status"] == "Done"
@@ -351,10 +372,22 @@ def upload():
     video = request.files.get("video")
     preset = request.form.get("preset", "720p")
     enhance = request.form.get("enhance", "false").lower() in ("1", "true", "yes", "on")
+    operation = request.form.get("operation", "convert")
+    compression = request.form.get("compression", "balanced")
+    try:
+        target_size_mb = float(request.form.get("target_size_mb", "0") or 0)
+    except ValueError:
+        return jsonify(error="Target size must be a valid number of megabytes."), 400
     if not video or not video.filename:
         return jsonify(error="Choose a video first."), 400
     if preset not in PRESETS:
         return jsonify(error="Choose a valid preset."), 400
+    if operation not in ("convert", "compress"):
+        return jsonify(error="Choose a valid operation."), 400
+    if operation == "compress" and compression not in ("light", "balanced", "strong", "target"):
+        return jsonify(error="Choose a valid compression profile."), 400
+    if operation == "compress" and compression == "target" and not (1 <= target_size_mb <= 500):
+        return jsonify(error="Target size must be between 1 MB and 500 MB."), 400
     extension = Path(video.filename).suffix.lower()
     if extension not in ALLOWED:
         return jsonify(error="Only MP4, MOV and MKV files are supported."), 400
@@ -362,7 +395,8 @@ def upload():
     job_id = uuid.uuid4().hex[:10]
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(video.filename).name)
     source = UPLOADS / f"{job_id}_{safe_name}"
-    output = CONVERTED / f"{job_id}_{Path(safe_name).stem}_{preset}.mp4"
+    output_label = compression if operation == "compress" else preset
+    output = CONVERTED / f"{job_id}_{Path(safe_name).stem}_{output_label}.mp4"
     try:
         video.save(source)
     except OSError:
@@ -380,7 +414,9 @@ def upload():
     with lock:
         jobs[job_id] = {
             "id": job_id, "filename": safe_name, "size": round(source.stat().st_size / (1024 * 1024), 2),
-            "preset": preset, "status": "Queued", "progress": 0,
+            "preset": preset, "operation": operation, "compression": compression if operation == "compress" else "",
+            "target_size_mb": target_size_mb if compression == "target" else 0,
+            "status": "Queued", "progress": 0,
             "duration": details["duration"], "resolution": details["resolution"],
             "input_width": details.get("width", 0), "input_height": details.get("height", 0),
             "enhance_requested": enhance, "enhancement_applied": False,
@@ -390,7 +426,7 @@ def upload():
         snapshot = dict(jobs[job_id])
 
     thread = threading.Thread(
-        target=run_job, args=(job_id, source, output, preset, enhance), daemon=True
+        target=run_job, args=(job_id, source, output, preset, enhance, operation, compression, target_size_mb), daemon=True
     )
     thread.start()
     return jsonify(snapshot), 201
