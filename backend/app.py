@@ -61,9 +61,9 @@ active_processes = {}
 lock = threading.Lock()
 upload_attempts = defaultdict(deque)
 OWNER_KEY_MIN_LENGTH = 48
-UPLOAD_RATE_LIMIT = 8
+UPLOAD_RATE_LIMIT = 4
 UPLOAD_RATE_WINDOW_SECONDS = 600
-MAX_VIDEO_DURATION_SECONDS = env_number("MAX_VIDEO_DURATION_SECONDS", 3 * 60 * 60)
+MAX_VIDEO_DURATION_SECONDS = env_number("MAX_VIDEO_DURATION_SECONDS", 60 * 60)
 slots = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
 ALLOWED = {".mp4", ".mov", ".mkv"}
 PRESETS = {
@@ -122,6 +122,9 @@ def upload_rate_allowed(ip):
         history = upload_attempts[ip]
         while history and now - history[0] > UPLOAD_RATE_WINDOW_SECONDS:
             history.popleft()
+        for stale_ip in [ip_key for ip_key, events in upload_attempts.items() if not events or now - events[-1] > UPLOAD_RATE_WINDOW_SECONDS]:
+            if stale_ip != ip:
+                upload_attempts.pop(stale_ip, None)
         if len(history) >= UPLOAD_RATE_LIMIT:
             return False
         history.append(now)
