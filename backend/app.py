@@ -57,6 +57,7 @@ app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
 
 jobs = {}
 created = {}  # job id -> time the job was created, used only for cleanup
+active_processes = {}
 lock = threading.Lock()
 upload_attempts = defaultdict(deque)
 OWNER_KEY_MIN_LENGTH = 48
@@ -214,6 +215,8 @@ def run_ffmpeg(command, job_id, total_duration):
         text=True, encoding="utf-8", errors="replace", bufsize=1
     )
     notes = deque(maxlen=8)
+    with lock:
+        active_processes[job_id] = process
     for line in process.stdout:
         if line.startswith("out_time_ms="):
             try:
@@ -225,7 +228,10 @@ def run_ffmpeg(command, job_id, total_duration):
                 pass
         elif line.strip() and not re.match(r"^[a-z_0-9]+=", line):
             notes.append(line.strip())
-    return process.wait(), notes
+    code = process.wait()
+    with lock:
+        active_processes.pop(job_id, None)
+    return code, notes
 
 
 def convert(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0):
@@ -344,7 +350,8 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
     with slots:
         with lock:
             # A queued job may have been deleted while waiting for a worker slot.
-            if job_id not in jobs:
+            if job_id not in jobs or jobs[job_id]["status"] == "Cancelled":
+                source.unlink(missing_ok=True)
                 return
             jobs[job_id]["status"] = "Processing"
         try:
@@ -533,6 +540,27 @@ def get_jobs():
     for job in owned:
         job.pop("owner_hash", None)
     return jsonify(owned)
+
+
+@app.post("/api/jobs/<job_id>/cancel")
+def cancel_job(job_id):
+    owner_key = request.headers.get("X-Owner-Key", "")
+    with lock:
+        job = jobs.get(job_id)
+        if not job or len(owner_key) < OWNER_KEY_MIN_LENGTH or not hmac.compare_digest(job.get("owner_hash", ""), owner_key_hash(owner_key)):
+            return jsonify(error="This video was not found or you do not have permission to cancel it."), 404
+        if job["status"] not in ("Queued", "Processing"):
+            return jsonify(error="This job is no longer active."), 409
+        process = active_processes.get(job_id)
+        job["status"] = "Cancelled"
+        job["progress"] = 0
+    if process and process.poll() is None:
+        process.terminate()
+    for path in UPLOADS.glob(f"{job_id}_*"):
+        path.unlink(missing_ok=True)
+    for path in CONVERTED.glob(f"{job_id}_*"):
+        path.unlink(missing_ok=True)
+    return jsonify(message="Job cancelled.", id=job_id)
 
 
 @app.delete("/api/jobs/<job_id>")
