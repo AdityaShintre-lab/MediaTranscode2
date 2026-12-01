@@ -18,11 +18,14 @@ Target draft release: 8 December 2026 — prepare and review changes before this
 - [x] Draft target-size mode (approximate; not guaranteed)
 - [x] Draft source/output size and percentage saved
 - [x] Draft multi-quality conversion from one upload
+- [x] Validate output quality before entering upload state
 - [ ] Preserve existing converter behavior
 
 ## Phase 2 — Security and privacy
 - [x] Draft browser-session ownership checks for jobs
 - [x] Draft owner checks for listing, download and deletion
+- [x] Send job-list owner capability in a request header rather than a URL query
+- [x] Reserve multi-output queue capacity atomically
 - [x] Draft FFprobe validation of video stream and duration
 - [x] Draft upload size cap, IP rate limit and duration cap
 - [x] Draft FFmpeg processing timeout
