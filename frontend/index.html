@@ -135,7 +135,21 @@
               <span class="upload-symbol"><svg class="ico" aria-hidden="true"><use href="#i-up"/></svg></span><strong>Drop your video here</strong><span class="muted">or <u>browse files</u> from your computer</span><small>MP4, MOV or MKV, up to 500 MB</small>
               <span class="file-picked" id="file-picked"></span>
             </label>
-            <div class="form-card"><label for="preset">Output preset</label><select id="preset"><option value="1080p">1080p · Full HD</option><option value="720p" selected>720p · HD</option><option value="480p">480p · Standard</option></select><label class="enhance-option" for="enhance-sharpness"><input type="checkbox" id="enhance-sharpness"><span><strong>Enhance sharpness when upscaling</strong><small>For upscaling: Lanczos resizing, temporal noise reduction, controlled edge sharpening, and subtle contrast, brightness and colour recovery. Takes longer to process.</small></span></label><div class="form-note">Your video will be converted to MP4 format.</div></div>
+            <div class="form-card">
+              <label for="operation">What do you want to do?</label>
+              <select id="operation"><option value="convert" selected>Convert video · Change resolution</option><option value="compress">Compress video · Reduce file size</option></select>
+              <div id="conversion-controls">
+                <label for="preset" style="display:block;margin-top:16px">Output preset</label><select id="preset"><option value="1080p">1080p · Full HD</option><option value="720p" selected>720p · HD</option><option value="480p">480p · Standard</option></select>
+                <label class="enhance-option" for="enhance-sharpness"><input type="checkbox" id="enhance-sharpness"><span><strong>Enhance sharpness when upscaling</strong><small>For upscaling: Lanczos resizing, temporal noise reduction, controlled edge sharpening, and subtle contrast, brightness and colour recovery. Takes longer to process.</small></span>
+                <div class="form-note">Your video will be converted to MP4 format.</div>
+              </div>
+              <div id="compression-controls" hidden>
+                <label for="compression" style="display:block;margin-top:16px">Compression level</label>
+                <select id="compression"><option value="light">Light · Keep more quality</option><option value="balanced" selected>Balanced · Recommended</option><option value="strong">Strong · Smaller file</option><option value="target">Target file size · Approximate</option></select>
+                <div id="target-size-field" hidden style="margin-top:14px"><label for="target-size-mb">Desired size (MB)</label><input id="target-size-mb" type="number" min="1" max="500" step="1" value="50" style="display:block;width:100%;margin-top:8px;padding:12px;border-radius:10px;border:1px solid var(--line);background:#0c1026;color:var(--star)"><small class="form-note">This is an approximate target. Actual size may differ, and quality depends on your source video.</small></div>
+                <div class="form-note">Compression keeps the source resolution and re-encodes to MP4. Smaller files may lose visual quality.</div>
+              </div>
+            </div>
             <div class="form-footer"><span class="muted">Your original file stays unchanged.</span><button class="primary" id="upload-button" type="submit">Start conversion</button></div>
             <p class="form-message" id="form-message" role="status"></p>
           </form>
