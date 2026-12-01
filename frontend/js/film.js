@@ -19,15 +19,10 @@ export class Film {
   async load(url) {
     const v = this.video;
     v.addEventListener('seeked', () => { this.busy = false; this.reveal(); this.pump(); });
-    try {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error('film ' + res.status);
-      this.blobUrl = URL.createObjectURL(await res.blob());
-      v.src = this.blobUrl;
-    } catch (e) {
-      v.src = url; // streaming fallback; the server supports range requests
-    }
-    v.preload = 'auto';
+    // Stream the video directly instead of downloading the full file into a Blob first.
+    // Metadata preload lets the browser fetch only what it needs initially.
+    v.src = url;
+    v.preload = 'metadata';
     v.load();
     await new Promise((ok, no) => {
       v.addEventListener('loadeddata', ok, { once: true });
