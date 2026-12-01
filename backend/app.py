@@ -533,39 +533,52 @@ def upload():
             return jsonify(error="That target size is too small for this video's duration. Choose a larger target size."), 400
 
     job_snapshots = []
+    jobs_to_submit = []
     presets_to_process = selected_presets if operation == "convert" else [preset]
-    try:
+    source_size = round(original_source.stat().st_size / (1024 * 1024), 2)
+
+    # Reserve capacity and create every sibling job in one critical section. This prevents
+    # simultaneous uploads (or a multi-quality upload near the limit) from overfilling the queue.
+    with lock:
+        active_count = sum(1 for job in jobs.values() if job["status"] in ("Queued", "Processing"))
+        if active_count + len(presets_to_process) > MAX_ACTIVE_JOBS:
+            original_source.unlink(missing_ok=True)
+            return jsonify(error="The conversion queue does not have enough room for all selected outputs. Wait for jobs to finish or select fewer qualities."), 429
+
         for selected_preset in presets_to_process:
             job_id = uuid.uuid4().hex[:10]
             source = original_source
             output_label = compression if operation == "compress" else selected_preset
             output = CONVERTED / f"{job_id}_{Path(safe_name).stem}_{output_label}.mp4"
-            with lock:
-                jobs[job_id] = {
-                    "id": job_id, "group_id": upload_id, "source_file": source.name,
-                    "filename": safe_name, "size": round(source.stat().st_size / (1024 * 1024), 2),
-                    "preset": selected_preset, "operation": operation, "compression": compression if operation == "compress" else "",
-                    "target_size_mb": target_size_mb if compression == "target" else 0,
-                    "status": "Queued", "progress": 0,
-                    "duration": details["duration"], "resolution": details["resolution"],
-                    "input_width": details.get("width", 0), "input_height": details.get("height", 0),
-                    "enhance_requested": enhance, "enhancement_applied": False,
-                    "error": "", "output": "", "owner_hash": owner_key_hash(owner_key)
-                }
-                created[job_id] = time.time()
-                snapshot = dict(jobs[job_id])
-                snapshot.pop("owner_hash", None)
-            JOB_EXECUTOR.submit(run_job, job_id, source, output, selected_preset, enhance, operation, compression, target_size_mb)
+            jobs[job_id] = {
+                "id": job_id, "group_id": upload_id, "source_file": source.name,
+                "filename": safe_name, "size": source_size,
+                "preset": selected_preset, "operation": operation, "compression": compression if operation == "compress" else "",
+                "target_size_mb": target_size_mb if compression == "target" else 0,
+                "status": "Queued", "progress": 0,
+                "duration": details["duration"], "resolution": details["resolution"],
+                "input_width": details.get("width", 0), "input_height": details.get("height", 0),
+                "enhance_requested": enhance, "enhancement_applied": False,
+                "error": "", "output": "", "owner_hash": owner_key_hash(owner_key)
+            }
+            created[job_id] = time.time()
+            snapshot = dict(jobs[job_id])
+            snapshot.pop("owner_hash", None)
             job_snapshots.append(snapshot)
-    except OSError:
-        original_source.unlink(missing_ok=True)
-        for snapshot in job_snapshots:
-            with lock:
+            jobs_to_submit.append((job_id, source, output, selected_preset))
+
+    try:
+        for job_id, source, output, selected_preset in jobs_to_submit:
+            JOB_EXECUTOR.submit(run_job, job_id, source, output, selected_preset, enhance, operation, compression, target_size_mb)
+    except RuntimeError:
+        # Executor shutdown is exceptional, but don't leave jobs visible as queued forever.
+        with lock:
+            for snapshot in job_snapshots:
                 jobs.pop(snapshot["id"], None)
                 created.pop(snapshot["id"], None)
-            for path in UPLOADS.glob(f"{snapshot['id']}_*"):
-                path.unlink(missing_ok=True)
-        return jsonify(error="The server could not prepare all requested output jobs. Please try again."), 507
+        original_source.unlink(missing_ok=True)
+        return jsonify(error="The processing service is restarting. Please try the upload again."), 503
+
     return jsonify({**job_snapshots[0], "jobs": job_snapshots}), 201
 
 
