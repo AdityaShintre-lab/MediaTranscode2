@@ -12,10 +12,10 @@ Production branch: main (protected by workflow; do not modify)
 - [ ] Add CHANGELOG.md
 
 ## Phase 1 — Video features
-- [ ] Video compressor mode
-- [ ] Compression presets: Light / Balanced / Strong
-- [ ] Target-size option with estimated (not guaranteed) output size
-- [ ] Display source and output size; calculate savings
+- [x] Draft Video compressor mode (Light/Balanced/Strong)
+- [x] Draft compression presets: Light / Balanced / Strong
+- [x] Draft target-size mode (approximate; not guaranteed)
+- [x] Draft source/output size and percentage saved
 - [ ] Multi-quality conversion from one upload
 - [ ] Preserve existing converter behavior
 
