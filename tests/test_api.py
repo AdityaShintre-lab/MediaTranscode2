@@ -7,6 +7,7 @@ from unittest.mock import patch
 from backend.app import (
     app, OWNER_KEY_MIN_LENGTH, jobs, created, lock, owner_key_hash,
     video_info, convert, source_refcounts, release_source_reference, validate_output,
+    active_processes, run_ffmpeg,
 )
 
 
@@ -152,6 +153,94 @@ class MediaTranscodeAPITests(unittest.TestCase):
             self.assertIsNone(problem)
         finally:
             os.remove(output)
+
+    def test_cancel_terminates_registered_ffmpeg_process(self):
+        job_id = "test-cancel-ffmpeg"
+        process_started = threading.Event()
+        allow_process_to_finish = threading.Event()
+        process_terminated = threading.Event()
+        cancel_result = []
+
+        class BlockingStdout:
+            def __iter__(self):
+                process_started.set()
+                allow_process_to_finish.wait(timeout=5)
+                if False:
+                    yield ""
+
+            def close(self):
+                pass
+
+        class FakeProcess:
+            def __init__(self):
+                self.returncode = None
+                self.stdout = BlockingStdout()
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = -15
+                process_terminated.set()
+
+            def kill(self):
+                self.returncode = -9
+
+            def wait(self, timeout=None):
+                return self.returncode if self.returncode is not None else 0
+
+        fake_process = FakeProcess()
+        with lock:
+            jobs[job_id] = {
+                "id": job_id, "owner_hash": owner_key_hash(self.owner_key),
+                "status": "Processing", "progress": 0, "group_id": "test-ffmpeg-group",
+            }
+            created[job_id] = 0
+
+        def start_process(*_args, **_kwargs):
+            self.assertTrue(lock.locked(), "FFmpeg must be started and registered under the job lock")
+            return fake_process
+
+        worker = threading.Thread(
+            target=lambda: cancel_result.append(
+                run_ffmpeg(["ffmpeg", "-version"], job_id, 1_000_000)
+            )
+        )
+        try:
+            with patch("backend.app.subprocess.Popen", side_effect=start_process):
+                worker.start()
+                self.assertTrue(process_started.wait(timeout=3))
+
+                def cancel():
+                    client = app.test_client()
+                    response = client.post(
+                        f"/api/jobs/{job_id}/cancel",
+                        headers={"X-Owner-Key": self.owner_key},
+                    )
+                    cancel_result.append(response.status_code)
+
+                cancel_worker = threading.Thread(target=cancel)
+                cancel_worker.start()
+                self.assertTrue(process_terminated.wait(timeout=3))
+                allow_process_to_finish.set()
+                worker.join(timeout=5)
+                cancel_worker.join(timeout=5)
+
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(cancel_worker.is_alive())
+            self.assertIn(200, cancel_result)
+            self.assertEqual(cancel_result[0][0], -15)
+            with lock:
+                self.assertEqual(jobs[job_id]["status"], "Cancelled")
+                self.assertNotIn(job_id, active_processes)
+        finally:
+            allow_process_to_finish.set()
+            if worker.is_alive():
+                worker.join(timeout=5)
+            with lock:
+                jobs.pop(job_id, None)
+                created.pop(job_id, None)
+                active_processes.pop(job_id, None)
 
     def test_jobs_requires_owner_key(self):
         response = self.client.get("/api/jobs")
