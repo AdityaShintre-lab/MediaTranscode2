@@ -125,10 +125,19 @@ Open http://127.0.0.1:8000. Flask serves the frontend and the API from one addre
 leaves the API address empty and no CORS is involved. `gunicorn` in `requirements.txt` is skipped on
 Windows automatically.
 
-## Not covered by this setup
+## Security boundaries and remaining limitations
 
-- **No login and shared job list.** `/api/jobs` lists every job on the server and `/api/download/<id>`
-  serves any finished file to anyone who has the ID. Anyone who finds your Render URL can also upload and
-  use your CPU. That is fine for a personal demo; add per-user isolation or a shared access key before
-  sharing it publicly.
+- **No user accounts or full authentication.** The browser creates a random session capability and sends it
+  in the `X-Owner-Key` header. The backend stores only its SHA-256 hash with each in-memory job and checks
+  it for listing, cancellation, deletion and download. This is basic per-browser-session isolation, not
+  identity verification, account recovery, or a substitute for third-party API authentication.
+- **Protect the browser session.** Anyone who obtains the session key can act as that browser for its jobs.
+  Do not expose it in URLs, screenshots, logs, analytics, or shared devices. Clearing session storage or
+  closing the tab may lose access to those jobs.
+- **The public service is not abuse-proof.** CORS only controls browser access; it is not authentication.
+  Direct HTTP clients can still reach the API. Before broad public or commercial use, add account/API-key
+  authentication, quotas, abuse monitoring, and a support/abuse process.
+- **No durable job database or object storage.** Jobs live in process memory and files live on temporary
+  disk unless a persistent disk is deliberately configured. Restarts, deploys, and free-instance sleep can
+  lose jobs and outputs.
 - **Jobs are in memory.** They do not survive restarts (by design, see the Render notes above).
