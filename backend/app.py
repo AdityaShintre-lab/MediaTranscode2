@@ -418,6 +418,9 @@ def health():
 def upload():
     video = request.files.get("video")
     preset = request.form.get("preset", "720p")
+    selected_presets = [p for p in request.form.get("presets", "").split(",") if p]
+    if not selected_presets:
+        selected_presets = [preset]
     enhance = request.form.get("enhance", "false").lower() in ("1", "true", "yes", "on")
     operation = request.form.get("operation", "convert")
     compression = request.form.get("compression", "balanced")
@@ -432,8 +435,12 @@ def upload():
         return jsonify(error="Too many uploads from this connection. Please wait 10 minutes before trying again."), 429
     if not video or not video.filename:
         return jsonify(error="Choose a video first."), 400
-    if preset not in PRESETS:
-        return jsonify(error="Choose a valid preset."), 400
+    if preset not in PRESETS or any(p not in PRESETS for p in selected_presets):
+        return jsonify(error="Choose valid output quality presets."), 400
+    if len(set(selected_presets)) != len(selected_presets):
+        return jsonify(error="Duplicate output quality selections are not allowed."), 400
+    if operation == "compress":
+        selected_presets = [preset]
     if operation not in ("convert", "compress"):
         return jsonify(error="Choose a valid operation."), 400
     if operation == "compress" and compression not in ("light", "balanced", "strong", "target"):
@@ -444,57 +451,75 @@ def upload():
     if extension not in ALLOWED:
         return jsonify(error="Only MP4, MOV and MKV files are supported."), 400
 
-    job_id = uuid.uuid4().hex[:10]
+    upload_id = uuid.uuid4().hex[:10]
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(video.filename).name)
-    source = UPLOADS / f"{job_id}_{safe_name}"
-    output_label = compression if operation == "compress" else preset
-    output = CONVERTED / f"{job_id}_{Path(safe_name).stem}_{output_label}.mp4"
+    original_source = UPLOADS / f"{upload_id}_{safe_name}"
     try:
-        video.save(source)
+        video.save(original_source)
     except OSError:
-        source.unlink(missing_ok=True)
+        original_source.unlink(missing_ok=True)
         return jsonify(error="The server could not store this upload (it may be out of disk space). Please try again later."), 507
 
     try:
         details = video_info(source)
     except FileNotFoundError:
-        source.unlink(missing_ok=True)
+        original_source.unlink(missing_ok=True)
         return jsonify(error="FFprobe not found. Install FFmpeg and add it to PATH."), 500
     except subprocess.TimeoutExpired:
-        source.unlink(missing_ok=True)
+        original_source.unlink(missing_ok=True)
         return jsonify(error="Video analysis timed out. Try a shorter or simpler video."), 400
     except Exception as error:
-        source.unlink(missing_ok=True)
+        original_source.unlink(missing_ok=True)
         return jsonify(error=str(error) or "The file could not be recognized as a valid video."), 400
 
     if details["duration"] > MAX_VIDEO_DURATION_SECONDS:
-        source.unlink(missing_ok=True)
+        original_source.unlink(missing_ok=True)
         return jsonify(error=f"Videos longer than {MAX_VIDEO_DURATION_SECONDS // 3600} hours are not currently supported."), 400
 
     if operation == "compress" and compression == "target" and details.get("duration", 0) > 0:
         estimated_total_bitrate = int(target_size_mb * 1024 * 1024 * 8 / details["duration"])
         if estimated_total_bitrate < 230_000:
-            source.unlink(missing_ok=True)
+            original_source.unlink(missing_ok=True)
             return jsonify(error="That target size is too small for this video's duration. Choose a larger target size."), 400
 
-    with lock:
-        jobs[job_id] = {
-            "id": job_id, "filename": safe_name, "size": round(source.stat().st_size / (1024 * 1024), 2),
-            "owner_hash": owner_key_hash(owner_key),
-            "preset": preset, "operation": operation, "compression": compression if operation == "compress" else "",
-            "target_size_mb": target_size_mb if compression == "target" else 0,
-            "status": "Queued", "progress": 0,
-            "duration": details["duration"], "resolution": details["resolution"],
-            "input_width": details.get("width", 0), "input_height": details.get("height", 0),
-            "enhance_requested": enhance, "enhancement_applied": False,
-            "error": "", "output": ""
-        }
-        created[job_id] = time.time()
-        snapshot = dict(jobs[job_id])
-    snapshot.pop("owner_hash", None)
+    job_snapshots = []
+    presets_to_process = selected_presets if operation == "convert" else [preset]
+    try:
+        for selected_preset in presets_to_process:
+            job_id = uuid.uuid4().hex[:10]
+            source = UPLOADS / f"{job_id}_{safe_name}"
+            shutil.copy2(original_source, source)
+            output_label = compression if operation == "compress" else selected_preset
+            output = CONVERTED / f"{job_id}_{Path(safe_name).stem}_{output_label}.mp4"
+            with lock:
+                jobs[job_id] = {
+                    "id": job_id, "filename": safe_name, "size": round(source.stat().st_size / (1024 * 1024), 2),
+                    "preset": selected_preset, "operation": operation, "compression": compression if operation == "compress" else "",
+                    "target_size_mb": target_size_mb if compression == "target" else 0,
+                    "status": "Queued", "progress": 0,
+                    "duration": details["duration"], "resolution": details["resolution"],
+                    "input_width": details.get("width", 0), "input_height": details.get("height", 0),
+                    "enhance_requested": enhance, "enhancement_applied": False,
+                    "error": "", "output": "", "owner_hash": owner_key_hash(owner_key)
+                }
+                created[job_id] = time.time()
+                snapshot = dict(jobs[job_id])
+                snapshot.pop("owner_hash", None)
+            JOB_EXECUTOR.submit(run_job, job_id, source, output, selected_preset, enhance, operation, compression, target_size_mb)
+            job_snapshots.append(snapshot)
+    except OSError:
+        original_source.unlink(missing_ok=True)
+        for snapshot in job_snapshots:
+            with lock:
+                jobs.pop(snapshot["id"], None)
+                created.pop(snapshot["id"], None)
+            for path in UPLOADS.glob(f"{snapshot['id']}_*"):
+                path.unlink(missing_ok=True)
+        return jsonify(error="The server could not prepare all requested output jobs. Please try again."), 507
+    finally:
+        original_source.unlink(missing_ok=True)
 
-    JOB_EXECUTOR.submit(run_job, job_id, source, output, preset, enhance, operation, compression, target_size_mb)
-    return jsonify(snapshot), 201
+    return jsonify({**job_snapshots[0], "jobs": job_snapshots}), 201
 
 
 @app.get("/api/jobs")
