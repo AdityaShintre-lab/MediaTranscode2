@@ -55,7 +55,7 @@ class MediaTranscodeAPITests(unittest.TestCase):
             created[fake_id] = 0
         try:
             other = "b" * OWNER_KEY_MIN_LENGTH
-            response = self.client.get("/api/jobs", query_string={"owner_key": other})
+            response = self.client.get("/api/jobs", headers={"X-Owner-Key": other})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json, [])
             delete = self.client.delete(f"/api/jobs/{fake_id}", headers={"X-Owner-Key": other})
