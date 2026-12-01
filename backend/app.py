@@ -491,6 +491,7 @@ def upload():
         }
         created[job_id] = time.time()
         snapshot = dict(jobs[job_id])
+    snapshot.pop("owner_hash", None)
 
     JOB_EXECUTOR.submit(run_job, job_id, source, output, preset, enhance, operation, compression, target_size_mb)
     return jsonify(snapshot), 201
