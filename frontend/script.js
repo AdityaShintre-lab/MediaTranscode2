@@ -97,7 +97,7 @@ function renderJobs() {
       <div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div>
       <span class="status ${esc(job.status)}">${esc(job.status)}</span>
       <span class="video-meta"> · ${esc(job.operation === "compress" ? "Compression · " + (job.compression || "Balanced") : job.preset)}</span>
-      ${job.status === "Done" ? `<p><a class="job-link" href="${esc(apiUrl("/api/download/" + job.id + "?owner_key=" + encodeURIComponent(ownerKey)))}">Download MP4</a></p><p class="video-meta">Output: ${readableSize(job.output_size || 0)} · ${job.size_change_percent >= 0 ? (job.size_change_percent + "% smaller") : (Math.abs(job.size_change_percent) + "% larger")}</p>` : ""}
+      ${job.status === "Done" ? `<p><a class="job-link" href="#" data-download-job="${esc(job.id)}">Download MP4</a></p><p class="video-meta">Output: ${readableSize(job.output_size || 0)} · ${job.size_change_percent >= 0 ? (job.size_change_percent + "% smaller") : (Math.abs(job.size_change_percent) + "% larger")}</p>` : ""}
       ${job.status === "Processing" ? "" : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete video</button>`}
       ${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}
     </article>`).join("") : list.length
@@ -113,6 +113,29 @@ function renderJobs() {
 
 // Delete actions are delegated because library and queue cards are re-rendered.
 document.addEventListener("click", async event => {
+  const downloadLink = event.target.closest("[data-download-job]");
+  if (downloadLink) {
+    event.preventDefault();
+    const id = downloadLink.dataset.downloadJob;
+    downloadLink.textContent = "Preparing download...";
+    try {
+      const response = await fetch(apiUrl("/api/download/" + encodeURIComponent(id)), {headers: {"X-Owner-Key": ownerKey}});
+      if (!response.ok) {
+        let message = "Download failed.";
+        try { message = (await response.json()).error || message; } catch {}
+        throw new Error(message);
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = jobs.get(id)?.filename?.replace(/\\.[^.]+$/, "") + "-converted.mp4" || "converted.mp4";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) { toast(error.message); }
+    finally { downloadLink.textContent = "Download MP4"; }
+    return;
+  }
   const button = event.target.closest("[data-delete-job]");
   if (!button) return;
   const jobId = button.dataset.deleteJob;
