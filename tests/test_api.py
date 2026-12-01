@@ -19,7 +19,7 @@ class MediaTranscodeAPITests(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
 
     def test_jobs_returns_empty_for_new_owner(self):
-        response = self.client.get("/api/jobs", query_string={"owner_key": self.owner_key})
+        response = self.client.get("/api/jobs", headers={"X-Owner-Key": self.owner_key})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json, [])
 
