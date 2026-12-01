@@ -32,3 +32,6 @@ Changes in this branch only. Production main is not modified.
 - Multiple output qualities now share one uploaded source file to avoid duplicating large uploads; source is removed after the last sibling job finishes.
 - Tightened draft upload rate limit (4 attempts per 10 minutes per IP) and default max video duration to 1 hour.
 - Updated Settings page to describe server processing, temporary retention and session limitations.
+
+- Added a server-wide active-job cap to prevent the in-memory queue growing without bound.
+- Added an FFmpeg integration-test warning cleanup (closing subprocess output streams) and queued-job cancel coverage.
