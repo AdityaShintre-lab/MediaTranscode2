@@ -121,6 +121,8 @@ class MediaTranscodeAPITests(unittest.TestCase):
     def test_output_validation_rejects_duration_mismatch(self):
         import os
         output = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False).name
+        with open(output, "wb") as handle:
+            handle.write(b"test-output")
         try:
             with patch("backend.app.video_info", return_value={
                 "duration": 10, "width": 640, "height": 360,
@@ -137,6 +139,8 @@ class MediaTranscodeAPITests(unittest.TestCase):
         import os
         from pathlib import Path
         output = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False).name
+        with open(output, "wb") as handle:
+            handle.write(b"test-output")
         try:
             with patch("backend.app.video_info", return_value={
                 "duration": 2.0, "width": 640, "height": 360,
