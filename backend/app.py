@@ -206,14 +206,16 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             elif compression == "target":
                 if not target_size_mb or target_size_mb <= 0:
                     raise ValueError("Enter a target file size greater than zero.")
-                total_bitrate = int(target_size_mb * 1024 * 1024 * 8 / max(info["duration"], 1))
+                if info["duration"] <= 0:
+                    raise ValueError("Could not read video duration to calculate target-size compression.") 
+                total_bitrate = int(target_size_mb * 1024 * 1024 * 8 / info["duration"])
                 target_video_bitrate = max(100_000, total_bitrate - 128_000)
                 crf, encode_preset = None, "veryfast"
             else:
                 raise ValueError("Choose a valid compression mode.")
         else:
             crf, encode_preset = "18", "veryfast"
-        if enhance and info["width"] and info["height"]:
+        if operation == "convert" and enhance and info["width"] and info["height"]:
             target_width, target_height, scale_factor = enhanced_output_size(
                 info["width"], info["height"], preset
             )
@@ -284,8 +286,12 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 jobs[job_id]["progress"] = 0
                 jobs[job_id]["encoder_fallback"] = True
 
+        output_size_mb = round(output.stat().st_size / (1024 * 1024), 2)
+        original_size_mb = jobs[job_id]["size"]
+        saved_percent = round((1 - output_size_mb / original_size_mb) * 100, 1) if original_size_mb else 0
         with lock:
-            jobs[job_id].update(status="Done", progress=100, output=output.name)
+            jobs[job_id].update(status="Done", progress=100, output=output.name,
+                                 output_size=output_size_mb, saved_percent=saved_percent)
     except FileNotFoundError:
         with lock:
             jobs[job_id].update(status="Failed", error="FFmpeg/FFprobe not found. Install FFmpeg and add it to PATH.")
