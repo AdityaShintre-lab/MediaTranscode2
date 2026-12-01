@@ -23,6 +23,22 @@ class MediaTranscodeAPITests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json, [])
 
+    def test_jobs_does_not_accept_owner_key_in_url(self):
+        response = self.client.get("/api/jobs", query_string={"owner_key": self.owner_key})
+        self.assertEqual(response.status_code, 401)
+
+    def test_cors_preflight_allows_owner_header(self):
+        response = self.client.options(
+            "/api/jobs",
+            headers={
+                "Origin": "https://mediatranscode.vercel.app",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "x-owner-key",
+            },
+        )
+        self.assertEqual(response.status_code, 204)
+        self.assertIn("x-owner-key", response.headers["Access-Control-Allow-Headers"].lower())
+
     def test_upload_rejects_missing_owner_key(self):
         response = self.client.post("/api/upload", data={"video": (io.BytesIO(b"not video"), "clip.mp4")})
         self.assertEqual(response.status_code, 400)
