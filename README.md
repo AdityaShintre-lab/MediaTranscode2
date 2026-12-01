@@ -35,7 +35,7 @@ ffprobe -version
 - FFmpeg conversion with progress updates
 - Optional enhanced upscaling: Lanczos scaling, temporal denoising, controlled edge sharpening and subtle contrast/colour recovery
 - Native Windows Intel Quick Sync H.264 attempt with automatic libx264 CPU fallback; libx264 CRF 18 on other systems
-- Queue status, cancellation, private job listing/download/delete controls
+- Queue status, cancellation, browser-session-owned job listing/download/delete controls
 - Temporary source cleanup and configurable finished-job retention
 - Responsive layout
 
@@ -111,3 +111,10 @@ Jobs are kept in memory, so the queue clears when the server restarts.
 ## Hosting it online
 
 The frontend can be hosted on Vercel and the backend (Flask + FFmpeg) on Render. Vercel's static hosting cannot run the backend. See [DEPLOYMENT.md](DEPLOYMENT.md) for the steps, environment variables and Render's limitations. Running locally as described above is unchanged.
+
+
+## Creator and app integrations
+
+MediaTranscode is being prepared for future use as a processing service that creator tools and other apps can call. The current public website API is **not yet a supported third-party developer API**: it uses browser-session ownership and in-memory jobs, so it is not suitable for external integrations or commercial workloads.
+
+The proposed API contract, integration phases, competitor categories, security requirements and release boundaries are documented in [API_INTEGRATION_ROADMAP.md](API_INTEGRATION_ROADMAP.md). The next production prerequisites are proper API-key authentication and tenant isolation, a durable database and object storage, and reliable worker processing. Webhooks and cloud/publishing integrations follow those foundations.
