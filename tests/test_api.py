@@ -1,7 +1,7 @@
 import io
 import unittest
 
-from backend.app import app, OWNER_KEY_MIN_LENGTH
+from backend.app import app, OWNER_KEY_MIN_LENGTH, jobs, created, lock, owner_key_hash
 
 
 class MediaTranscodeAPITests(unittest.TestCase):
@@ -47,6 +47,23 @@ class MediaTranscodeAPITests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 204)
         self.assertIn("DELETE", response.headers["Access-Control-Allow-Methods"])
+
+    def test_job_isolation_for_other_owner(self):
+        fake_id = "test-owner-job"
+        with lock:
+            jobs[fake_id] = {"id": fake_id, "owner_hash": owner_key_hash(self.owner_key), "status": "Queued"}
+            created[fake_id] = 0
+        try:
+            other = "b" * OWNER_KEY_MIN_LENGTH
+            response = self.client.get("/api/jobs", query_string={"owner_key": other})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json, [])
+            delete = self.client.delete(f"/api/jobs/{fake_id}", headers={"X-Owner-Key": other})
+            self.assertEqual(delete.status_code, 404)
+        finally:
+            with lock:
+                jobs.pop(fake_id, None)
+                created.pop(fake_id, None)
 
     def test_cors_rejects_unknown_origin(self):
         response = self.client.options(
