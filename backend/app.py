@@ -461,7 +461,7 @@ def upload():
         return jsonify(error="The server could not store this upload (it may be out of disk space). Please try again later."), 507
 
     try:
-        details = video_info(source)
+        details = video_info(original_source)
     except FileNotFoundError:
         original_source.unlink(missing_ok=True)
         return jsonify(error="FFprobe not found. Install FFmpeg and add it to PATH."), 500
