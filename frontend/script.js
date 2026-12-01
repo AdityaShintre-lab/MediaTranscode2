@@ -17,6 +17,7 @@ function getOwnerKey() {
   return key;
 }
 const ownerKey = getOwnerKey();
+let activeUpload = null;
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
 const icon = (name, cls = "ico") => `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 
@@ -26,6 +27,30 @@ const apiUrl = (path) => `${API_BASE}${path}`;
 
 // Every API call goes through here. It always returns parsed JSON or throws an Error with a
 // readable message, so an HTML error page can never reach JSON.parse again.
+async function uploadJson(path, form, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", apiUrl(path));
+    xhr.upload.addEventListener("progress", event => {
+      if (event.lengthComputable) onProgress(event.loaded, event.total);
+    });
+    xhr.addEventListener("load", () => {
+      let data;
+      try { data = JSON.parse(xhr.responseText); }
+      catch { reject(new Error("The server returned an unreadable response. Please try again.")); return; }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(new Error(data.error || `Upload failed (HTTP ${xhr.status}).`));
+        return;
+      }
+      resolve(data);
+    });
+    xhr.addEventListener("error", () => reject(new Error("Upload failed because the connection was interrupted.")));
+    xhr.addEventListener("abort", () => reject(new Error("Upload cancelled.")));
+    xhr.send(form);
+    activeUpload = xhr;
+  });
+}
+
 async function apiJson(path, options) {
   let response;
   try {
@@ -215,7 +240,11 @@ $("upload-form").addEventListener("submit", async event => {
   if (file.size > 500 * 1024 * 1024) return $("form-message").textContent = "This file is larger than 500 MB.";
   $("upload-button").disabled = true;
   $("upload-button").textContent = "Uploading...";
+  $("cancel-upload").hidden = false;
+  $("upload-progress").hidden = false;
+  $("upload-progress").value = 0;
   $("form-message").textContent = "Uploading your video...";
+  
   const operation = $("operation").value;
   const form = new FormData();
   form.append("video", file);
@@ -234,7 +263,11 @@ $("upload-form").addEventListener("submit", async event => {
   form.append("target_size_mb", $("target-size-mb").value);
   form.append("enhance", $("enhance-sharpness").checked ? "true" : "false");
   try {
-    const result = await apiJson("/api/upload", {method:"POST", body:form});
+    const result = await uploadJson("/api/upload", form, (loaded, total) => {
+      const percent = Math.round(loaded / total * 100);
+      $("upload-progress").value = percent;
+      $("form-message").textContent = `Uploading ${percent}% · ${readableSize(loaded / 1024 / 1024)} of ${readableSize(total / 1024 / 1024)`;
+    });
     const createdJobs = result.jobs || [result];
     createdJobs.forEach(job => {
       job.localAdded = Date.now();
@@ -251,10 +284,15 @@ $("upload-form").addEventListener("submit", async event => {
   } catch (error) {
     $("form-message").textContent = error.message;
   } finally {
+    activeUpload = null;
+    $("cancel-upload").hidden = true;
+    $("upload-progress").hidden = true;
+    $("upload-progress").value = 0;
     $("upload-button").disabled = false;
     $("upload-button").textContent = operation === "compress" ? "Start compression" : "Start conversion";
   }
 });
+$("cancel-upload").addEventListener("click", () => activeUpload?.abort());
 
 let polling = false;
 const hasActiveJobs = () => [...jobs.values()].some(job => job.status === "Queued" || job.status === "Processing");
