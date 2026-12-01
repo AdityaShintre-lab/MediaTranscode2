@@ -1,6 +1,6 @@
 # MediaTranscode2 Draft Upgrade Roadmap
 
-Status: Draft planning. No feature implementation started yet.
+Status: Active draft upgrades; code changes are on the feature branch and testing is ongoing.
 Working branch: feature/production-upgrades
 Production branch: main (protected by workflow; do not modify)
 
@@ -16,23 +16,23 @@ Production branch: main (protected by workflow; do not modify)
 - [x] Draft compression presets: Light / Balanced / Strong
 - [x] Draft target-size mode (approximate; not guaranteed)
 - [x] Draft source/output size and percentage saved
-- [ ] Multi-quality conversion from one upload
+- [x] Draft multi-quality conversion from one upload
 - [ ] Preserve existing converter behavior
 
 ## Phase 2 — Security and privacy
-- [ ] Job/file ownership and access checks
-- [ ] Prevent cross-user listing, download, deletion
-- [ ] Validate actual media with ffprobe; don't trust extension/MIME alone
-- [ ] Upload limits and abuse/rate controls
-- [ ] FFmpeg time/resource limits
+- [x] Draft browser-session ownership checks for jobs
+- [x] Draft owner checks for listing, download and deletion
+- [x] Draft FFprobe validation of video stream and duration
+- [x] Draft upload size cap, IP rate limit and duration cap
+- [x] Draft FFmpeg processing timeout
 - [ ] Privacy/retention notice and automatic cleanup
 - [ ] Security review of API routes and CORS
 
 ## Phase 3 — Reliability
 - [ ] Better FFmpeg failure reporting
-- [ ] Cancellation
+- [x] Draft cancel queued/processing jobs
 - [ ] Accurate progress (avoid fake progress)
-- [ ] Queue behavior under Render limits
+- [x] Draft bounded worker pool
 - [ ] Persistence across process restarts (database design)
 - [ ] Durable file storage (object-storage design)
 
@@ -57,7 +57,7 @@ Production branch: main (protected by workflow; do not modify)
 - [ ] CI
 - [ ] SEO metadata, sitemap, robots, Search Console setup
 - [ ] README/deployment docs
-- [ ] Terms, Privacy Policy, copyright/contact and retention disclosures
+- [x] Draft Terms and Privacy pages (operator/contact/copyright details still need legal review)
 - [ ] FFmpeg build/license and codec/patent review
 - [ ] Final acceptance testing on desktop/mobile
 - [ ] Release checklist and rollback plan
