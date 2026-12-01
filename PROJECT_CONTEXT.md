@@ -15,17 +15,22 @@ Last updated: 2026-12-02
 Build a reliable, privacy-conscious video conversion and compression service, eventually suitable for real users and monetization—not just an OJT demo.
 
 ## Existing capabilities (verified on the draft branch as of 2026-12-02)
-- Upload videos (MP4/MOV/MKV; configured upload limit previously 500 MB)
-- Convert to MP4 at preset resolutions (1080p/720p/480p)
-- Background conversion/jobs with status
-- Optional enhancement/sharpening during upscaling
-- Draft compressor (Light/Balanced/Strong and approximate target size)
-- Draft multi-quality conversion in a single upload
-- Draft session-owner token checks for job list/download/delete
-- Draft cancellation, bounded queue, upload rate limit, FFprobe validation and processing timeout
-- Draft Privacy/Terms pages, sitemap/robots, skip-intro option, streamed cinematic video
-- Library/Queue interface and file download/delete controls
-- Cinematic landing/intro experience
+- Upload MP4/MOV/MKV videos (configured upload limit: 500 MB).
+- Convert to MP4 at 1080p / 720p / 480p presets.
+- Convert one upload into multiple quality outputs.
+- Compress using Light / Balanced / Strong CRF profiles or approximate target-size bitrate mode.
+- Optional Lanczos upscaling + denoise + sharpening + contrast/saturation adjustment; this is FFmpeg filter processing, not AI super-resolution.
+- Background jobs with queue, progress, cancellation, and Library/Queue views.
+- Delete completed/cancelled jobs and download completed MP4 files.
+- Browser-session owner key checks for job listing/download/delete; this is not full user authentication.
+- Upload extension checks, FFprobe media validation, upload rate limiting, bounded queue and processing timeout.
+- Shared upload files are reference-counted across multi-quality jobs and released only after all workers exit.
+- FFmpeg process registration and job-state checks are synchronized to reduce cancellation races.
+- Completed outputs are checked with FFprobe for readability, dimensions and approximate duration before being marked Done.
+- Portrait rotation metadata and HDR transfer metadata are detected; HDR is not tone-mapped, and the UI warns that colours may differ.
+- Optional audio mapping supports videos without an audio stream; output scaling handles odd source dimensions.
+- API and FFmpeg integration tests run in GitHub Actions; JavaScript syntax is checked in CI.
+- Privacy/Terms pages, sitemap/robots, skip-intro option and cinematic landing experience.
 
 ## Hosting constraints
 - Render free service has limited RAM/CPU and may sleep; CPU-only encoding is expected.
@@ -45,16 +50,18 @@ Build a reliable, privacy-conscious video conversion and compression service, ev
 9. The user wants to understand and explain the code for presentations/viva; don't simply make changes without explaining.
 10. Don't add AI-generated sounding copy, watermarks, or unnecessary file/comment clutter.
 
-## Planned improvements (draft, not yet implemented)
-- Video compressor: presets (Light/Balanced/Strong), target-size mode, estimated output size, before/after size and savings; estimate must be clearly labelled as estimate.
-- Multi-quality output from one upload.
-- Security/privacy: ownership and authorization, private file access, upload validation beyond extension, rate/abuse limits, resource/time limits, secure deletion/retention policy.
-- Reliability: cancellation, honest progress/status, FFmpeg errors/timeouts, persistence, queue behavior and recovery.
-- UX/performance: skip intro/direct converter, reduce intro asset download, mobile improvements, previews/metadata, accessibility.
-- Analytics: privacy-conscious event tracking, avoid collecting filenames or video contents.
-- Product infrastructure: database, object storage, accounts, credits/subscriptions and payment integration (later, not until architecture/security review).
-- Testing: API and conversion tests, frontend checks, CI.
-- SEO/launch: metadata, Open Graph, sitemap/robots, docs, privacy/terms/copyright/license review.
+## Remaining improvements (not yet implemented / not yet production-ready)
+- Durable database-backed job records and queue recovery across Render restarts.
+- Persistent object storage and secure, expiring download links; current Render local files are ephemeral.
+- Real user accounts/authentication and authorization; current owner key is a browser-session token, not an account system.
+- Stronger media security review, content/codec limits, and abuse controls before accepting untrusted public traffic at scale.
+- Explicit cancellation/retry semantics and more adversarial concurrency tests.
+- Broader media compatibility matrix: HEVC/AV1, 10-bit, HDR tone mapping, rotation edge cases, damaged files, variable frame rate, subtitles/attachments, very short/long media.
+- Production analytics with privacy-conscious event tracking; do not collect filenames or video contents.
+- Frontend performance, mobile accessibility, previews/metadata, and reduced landing-page asset downloads.
+- Creator/editor integrations, API keys, webhooks, and upload workflows; these are roadmap concepts, not current capabilities.
+- Accounts, credits/subscriptions and payment integration only after architecture/security review.
+- SEO, launch, privacy/terms/copyright/license review.
 
 ## Decisions and release policy
 - Develop and test in this branch first.
