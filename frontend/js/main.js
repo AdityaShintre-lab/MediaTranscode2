@@ -124,6 +124,6 @@ $('enter-sound').addEventListener('click', () => leave(true));
 $('enter-quiet').addEventListener('click', () => leave(false));
 $('skip-intro')?.addEventListener('click', () => {
   finish(true);
-  $('app').scrollIntoView({behavior: 'instant', block: 'start'});
+  $('app').scrollIntoView({behavior: 'auto', block: 'start'});
 });
 addEventListener('keydown', event => { if (event.key === 'Escape' && overture) leave(Sound.on); });
