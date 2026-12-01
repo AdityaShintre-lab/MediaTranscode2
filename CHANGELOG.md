@@ -28,3 +28,7 @@ Changes in this branch only. Production main is not modified.
 
 - Added direct skip-intro control and changed the cinematic video asset to direct streaming with metadata preload instead of full-asset Blob buffering.
 - Added canonical/description/Open Graph metadata and sitemap/robots files.
+
+- Multiple output qualities now share one uploaded source file to avoid duplicating large uploads; source is removed after the last sibling job finishes.
+- Tightened draft upload rate limit (4 attempts per 10 minutes per IP) and default max video duration to 1 hour.
+- Updated Settings page to describe server processing, temporary retention and session limitations.
