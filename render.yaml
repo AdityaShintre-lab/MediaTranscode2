@@ -20,6 +20,8 @@ services:
       # Convert one video at a time; further uploads wait as "Queued".
       - key: MAX_CONCURRENT_JOBS
         value: "1"
+      - key: TRUST_PROXY
+        value: "1"
       # Disk is temporary on Render: delete source uploads right after conversion and
       # remove finished files and jobs after 6 hours.
       - key: CLEANUP_AFTER_HOURS
