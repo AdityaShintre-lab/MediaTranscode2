@@ -209,7 +209,9 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 if info["duration"] <= 0:
                     raise ValueError("Could not read video duration to calculate target-size compression.") 
                 total_bitrate = int(target_size_mb * 1024 * 1024 * 8 / info["duration"])
-                target_video_bitrate = max(100_000, total_bitrate - 128_000)
+                if total_bitrate < 230_000:
+                    raise ValueError("The target size is too small for this video duration. Choose a larger target size.")
+                target_video_bitrate = total_bitrate - 128_000
                 crf, encode_preset = None, "veryfast"
             else:
                 raise ValueError("Choose a valid compression mode.")
@@ -416,6 +418,12 @@ def upload():
         return jsonify(error="FFprobe not found. Install FFmpeg and add it to PATH."), 500
     except Exception:
         details = {"duration": 0, "resolution": "Unknown"}
+
+    if operation == "compress" and compression == "target" and details.get("duration", 0) > 0:
+        estimated_total_bitrate = int(target_size_mb * 1024 * 1024 * 8 / details["duration"])
+        if estimated_total_bitrate < 230_000:
+            source.unlink(missing_ok=True)
+            return jsonify(error="That target size is too small for this video's duration. Choose a larger target size."), 400
 
     with lock:
         jobs[job_id] = {
