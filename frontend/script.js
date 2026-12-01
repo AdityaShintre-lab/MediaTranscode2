@@ -266,7 +266,7 @@ $("upload-form").addEventListener("submit", async event => {
     const result = await uploadJson("/api/upload", form, (loaded, total) => {
       const percent = Math.round(loaded / total * 100);
       $("upload-progress").value = percent;
-      $("form-message").textContent = `Uploading ${percent}% · ${readableSize(loaded / 1024 / 1024)} of ${readableSize(total / 1024 / 1024)`;
+      $("form-message").textContent = `Uploading ${percent}% · ${readableSize(loaded / 1024 / 1024)} of ${readableSize(total / 1024 / 1024)}`;
     });
     const createdJobs = result.jobs || [result];
     createdJobs.forEach(job => {
