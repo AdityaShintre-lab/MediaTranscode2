@@ -15,3 +15,13 @@ Changes in this branch only. Production main is not modified.
 - Added output-size and percentage-change reporting after completed jobs.
 - Updated library and queue labels to identify compression jobs.
 - These changes are on feature/production-upgrades only. They have not been locally run against FFmpeg or browser-tested yet; validation remains required before release.
+
+## 2026-12-02 — Additional draft improvements
+- Added multiple resolution outputs from one upload (one queued job per selected quality).
+- Added browser-session ownership checks for job listing, downloads and deletion.
+- Added authenticated download via header rather than putting the owner key in the URL.
+- Added cancel controls and backend cancellation endpoint for queued/processing jobs.
+- Added bounded worker pool, FFprobe stream validation, maximum duration, upload attempt rate limit and FFmpeg timeout.
+- Added API smoke/security tests and CI test step.
+- Added draft Privacy Policy and Terms pages.
+- These draft changes need browser and real-media testing; they are not production-ready or deployed.
