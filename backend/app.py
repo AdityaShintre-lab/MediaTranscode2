@@ -217,6 +217,15 @@ def run_ffmpeg(command, job_id, total_duration):
     notes = deque(maxlen=8)
     with lock:
         active_processes[job_id] = process
+    timeout_seconds = max(180, total_duration / 1_000_000 * 2 + 120)
+    timed_out = threading.Event()
+    def kill_if_timed_out():
+        if process.poll() is None:
+            timed_out.set()
+            process.kill()
+    timer = threading.Timer(timeout_seconds, kill_if_timed_out)
+    timer.daemon = True
+    timer.start()
     for line in process.stdout:
         if line.startswith("out_time_ms="):
             try:
@@ -229,6 +238,9 @@ def run_ffmpeg(command, job_id, total_duration):
         elif line.strip() and not re.match(r"^[a-z_0-9]+=", line):
             notes.append(line.strip())
     code = process.wait()
+    timer.cancel()
+    if timed_out.is_set():
+        notes.append("FFmpeg exceeded its processing time limit.")
     with lock:
         active_processes.pop(job_id, None)
     return code, notes
@@ -319,6 +331,8 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 with lock:
                     jobs[job_id]["encoder"] = encoder_name
                 break
+            if "FFmpeg exceeded its processing time limit." in notes:
+                raise TimeoutError("Video processing took too long and was stopped. Try a shorter video or lower output quality.")
             app.logger.warning(
                 "FFmpeg %s attempt failed for job %s (exit %s): %s",
                 encoder_name, job_id, code, " | ".join(notes)
@@ -342,7 +356,8 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             jobs[job_id].update(status="Failed", error="FFmpeg/FFprobe not found. Install FFmpeg and add it to PATH.")
     except Exception as error:
         with lock:
-            jobs[job_id].update(status="Failed", error=str(error))
+            if job_id in jobs and jobs[job_id]["status"] != "Cancelled":
+                jobs[job_id].update(status="Failed", error=str(error))
 
 
 def run_job(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0):
