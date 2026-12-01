@@ -159,7 +159,8 @@ class MediaTranscodeAPITests(unittest.TestCase):
         process_started = threading.Event()
         allow_process_to_finish = threading.Event()
         process_terminated = threading.Event()
-        cancel_result = []
+        ffmpeg_result = []
+        cancel_status = []
 
         class BlockingStdout:
             def __iter__(self):
@@ -202,7 +203,7 @@ class MediaTranscodeAPITests(unittest.TestCase):
             return fake_process
 
         worker = threading.Thread(
-            target=lambda: cancel_result.append(
+            target=lambda: ffmpeg_result.append(
                 run_ffmpeg(["ffmpeg", "-version"], job_id, 1_000_000)
             )
         )
@@ -217,7 +218,7 @@ class MediaTranscodeAPITests(unittest.TestCase):
                         f"/api/jobs/{job_id}/cancel",
                         headers={"X-Owner-Key": self.owner_key},
                     )
-                    cancel_result.append(response.status_code)
+                    cancel_status.append(response.status_code)
 
                 cancel_worker = threading.Thread(target=cancel)
                 cancel_worker.start()
@@ -228,8 +229,8 @@ class MediaTranscodeAPITests(unittest.TestCase):
 
             self.assertFalse(worker.is_alive())
             self.assertFalse(cancel_worker.is_alive())
-            self.assertIn(200, cancel_result)
-            self.assertEqual(cancel_result[0][0], -15)
+            self.assertEqual(cancel_status, [200])
+            self.assertEqual(ffmpeg_result[0][0], -15)
             with lock:
                 self.assertEqual(jobs[job_id]["status"], "Cancelled")
                 self.assertNotIn(job_id, active_processes)
