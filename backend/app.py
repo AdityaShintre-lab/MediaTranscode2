@@ -1,12 +1,14 @@
 import os
 import re
+import hashlib
+import hmac
 import time
 import uuid
 import shutil
 import mimetypes
 import threading
 import subprocess
-from collections import deque
+from collections import deque, defaultdict
 from pathlib import Path
 from flask import Flask, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
@@ -54,6 +56,11 @@ app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
 jobs = {}
 created = {}  # job id -> time the job was created, used only for cleanup
 lock = threading.Lock()
+upload_attempts = defaultdict(deque)
+OWNER_KEY_MIN_LENGTH = 48
+UPLOAD_RATE_LIMIT = 8
+UPLOAD_RATE_WINDOW_SECONDS = 600
+MAX_VIDEO_DURATION_SECONDS = env_number("MAX_VIDEO_DURATION_SECONDS", 3 * 60 * 60)
 slots = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
 ALLOWED = {".mp4", ".mov", ".mkv"}
 PRESETS = {
@@ -90,6 +97,32 @@ ALLOWED_ORIGINS = [
 
 def origin_allowed(origin):
     return ALLOW_ANY_ORIGIN or any(p.fullmatch(origin) for p in ALLOWED_ORIGINS)
+
+
+def owner_key_hash(owner_key):
+    return hashlib.sha256(owner_key.encode("utf-8")).hexdigest()
+
+
+def owned_job(job_id, owner_key):
+    if not owner_key or len(owner_key) < OWNER_KEY_MIN_LENGTH:
+        return None
+    with lock:
+        job = jobs.get(job_id)
+        if job and hmac.compare_digest(job.get("owner_hash", ""), owner_key_hash(owner_key)):
+            return dict(job)
+    return None
+
+
+def upload_rate_allowed(ip):
+    now = time.time()
+    with lock:
+        history = upload_attempts[ip]
+        while history and now - history[0] > UPLOAD_RATE_WINDOW_SECONDS:
+            history.popleft()
+        if len(history) >= UPLOAD_RATE_LIMIT:
+            return False
+        history.append(now)
+        return True
 
 
 @app.before_request
@@ -130,15 +163,17 @@ def add_cors_headers(response):
 def video_info(path):
     command = [
         "ffprobe", "-v", "error", "-show_entries",
-        "format=duration:stream=width,height", "-of", "json", str(path)
+        "format=duration:stream=codec_type,width,height", "-of", "json", str(path)
     ]
-    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=30)
     import json
     data = json.loads(result.stdout)
-    video = next((s for s in data.get("streams", []) if s.get("width")), {})
+    video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video" and s.get("width")), {})
     duration = float(data.get("format", {}).get("duration", 0))
     width = int(video.get("width") or 0)
     height = int(video.get("height") or 0)
+    if not video or duration <= 0:
+        raise ValueError("The uploaded file does not appear to contain a valid video stream.")
     return {
         "duration": round(duration, 1),
         "width": width,
@@ -386,6 +421,11 @@ def upload():
         target_size_mb = float(request.form.get("target_size_mb", "0") or 0)
     except ValueError:
         return jsonify(error="Target size must be a valid number of megabytes."), 400
+    owner_key = request.form.get("owner_key", "")
+    if len(owner_key) < OWNER_KEY_MIN_LENGTH:
+        return jsonify(error="Your browser session key is missing. Refresh the page and try again."), 400
+    if not upload_rate_allowed(request.remote_addr or "unknown"):
+        return jsonify(error="Too many uploads from this connection. Please wait 10 minutes before trying again."), 429
     if not video or not video.filename:
         return jsonify(error="Choose a video first."), 400
     if preset not in PRESETS:
@@ -416,8 +456,16 @@ def upload():
     except FileNotFoundError:
         source.unlink(missing_ok=True)
         return jsonify(error="FFprobe not found. Install FFmpeg and add it to PATH."), 500
-    except Exception:
-        details = {"duration": 0, "resolution": "Unknown"}
+    except subprocess.TimeoutExpired:
+        source.unlink(missing_ok=True)
+        return jsonify(error="Video analysis timed out. Try a shorter or simpler video."), 400
+    except Exception as error:
+        source.unlink(missing_ok=True)
+        return jsonify(error=str(error) or "The file could not be recognized as a valid video."), 400
+
+    if details["duration"] > MAX_VIDEO_DURATION_SECONDS:
+        source.unlink(missing_ok=True)
+        return jsonify(error=f"Videos longer than {MAX_VIDEO_DURATION_SECONDS // 3600} hours are not currently supported."), 400
 
     if operation == "compress" and compression == "target" and details.get("duration", 0) > 0:
         estimated_total_bitrate = int(target_size_mb * 1024 * 1024 * 8 / details["duration"])
@@ -428,6 +476,7 @@ def upload():
     with lock:
         jobs[job_id] = {
             "id": job_id, "filename": safe_name, "size": round(source.stat().st_size / (1024 * 1024), 2),
+            "owner_hash": owner_key_hash(owner_key),
             "preset": preset, "operation": operation, "compression": compression if operation == "compress" else "",
             "target_size_mb": target_size_mb if compression == "target" else 0,
             "status": "Queued", "progress": 0,
@@ -448,8 +497,15 @@ def upload():
 
 @app.get("/api/jobs")
 def get_jobs():
+    owner_key = request.args.get("owner_key", "")
+    if len(owner_key) < OWNER_KEY_MIN_LENGTH:
+        return jsonify(error="A valid browser session key is required."), 401
+    key_hash = owner_key_hash(owner_key)
     with lock:
-        return jsonify(list(jobs.values()))
+        owned = [dict(job) for job in jobs.values() if hmac.compare_digest(job.get("owner_hash", ""), key_hash)]
+    for job in owned:
+        job.pop("owner_hash", None)
+    return jsonify(owned)
 
 
 @app.delete("/api/jobs/<job_id>")
@@ -457,8 +513,9 @@ def delete_job(job_id):
     """Delete a queued or finished job and its source/output files."""
     with lock:
         job = jobs.get(job_id)
-        if not job:
-            return jsonify(error="This video was not found. It may already have been deleted."), 404
+        owner_key = request.headers.get("X-Owner-Key", "")
+        if not job or len(owner_key) < OWNER_KEY_MIN_LENGTH or not hmac.compare_digest(job.get("owner_hash", ""), owner_key_hash(owner_key)):
+            return jsonify(error="This video was not found or you do not have permission to delete it."), 404
         if job["status"] == "Processing":
             return jsonify(error="This video is currently processing. Wait until it finishes before deleting it."), 409
 
@@ -482,8 +539,7 @@ def delete_job(job_id):
 
 @app.get("/api/download/<job_id>")
 def download(job_id):
-    with lock:
-        job = jobs.get(job_id)
+    job = owned_job(job_id, request.args.get("owner_key", ""))
     if not job or job["status"] != "Done":
         return jsonify(error="This converted video is not ready."), 404
     path = CONVERTED / job["output"]
