@@ -29,18 +29,21 @@ ffprobe -version
 ## Features
 
 - MP4, MOV and MKV upload (maximum 500 MB)
-- 1080p, 720p and 480p MP4 output
+- Convert to 1080p, 720p and 480p MP4 (select more than one quality in a single upload)
+- Video compression profiles (Light, Balanced, Strong) and approximate target-size mode
+- Source/output file-size comparison
 - FFmpeg conversion with progress updates
 - Optional enhanced upscaling: Lanczos scaling, temporal denoising, controlled edge sharpening and subtle contrast/colour recovery
 - Native Windows Intel Quick Sync H.264 attempt with automatic libx264 CPU fallback; libx264 CRF 18 on other systems
-- Queue status and converted-file download
+- Queue status, cancellation, private job listing/download/delete controls
+- Temporary source cleanup and configurable finished-job retention
 - Responsive layout
 
 ## The scroll story
 
 The page opens on a wall of ivory and obsidian slabs that is played like a phrase, then parts onto a single star. From there scrolling drives everything: the star swells, explodes, its debris scatters and settles into a galaxy, and the camera dives into it and arrives at the workspace.
 
-- **Film:** `frontend/media/cosmos-1080.mp4` (phones get `cosmos-720.mp4`). It sits behind the whole page. Scrolling sets its `currentTime`, so it plays forward and backward with you. It is an original render, so there is nothing to license.
+- **Film:** `frontend/assets/media/cosmos-1080.mp4` (phones get `cosmos-720.mp4`). Scrolling sets its `currentTime`; the browser streams it directly instead of buffering the entire file into a Blob. It is an original render.
 - **Lettering:** every line is assembled from particles that share the page's 3D perspective, on the same clock as the film.
 - **Sound:** off by default. *Enter with sound* or the **Sound** button turns it on; all notes are synthesized in the browser.
 - **Fallbacks:** stills replace the film when video cannot play, when the browser asks to save data, and for visitors who prefer reduced motion. Without WebGL the slabs are drawn in CSS and the particles are skipped. The workspace works in every case.
@@ -72,6 +75,17 @@ node encode.mjs
 
 The earlier film-frame flight (`frontend/frames/`, `tools/make_frames.py`) is kept in the repository but the page no longer loads it.
 
+## Draft upgrade branch
+
+The `feature/production-upgrades` branch contains ongoing work (compressor, multiple output qualities, browser-session ownership, cancellation, limits, tests and draft policy pages). It is not production-ready until real-video/browser testing and release review are completed. Production `main` is intentionally unchanged.
+
+Run API smoke tests locally:
+
+```powershell
+pip install -r requirements.txt
+python -m unittest discover -s tests -v
+```
+
 ## Simple project structure
 
 - `backend/app.py` — Flask routes, upload checks and FFmpeg conversion
@@ -82,7 +96,7 @@ The earlier film-frame flight (`frontend/frames/`, `tools/make_frames.py`) is ke
 - `frontend/script.js` — workspace: navigation, upload, queue and progress
 - `frontend/js/main.js` — starts the cinematic layers and their fallbacks
 - `frontend/js/director.js` — turns scroll into one smoothed timeline
-- `frontend/js/film.js` — buffers and scrubs the video
+- `frontend/js/film.js` — streams and scrubs the video
 - `frontend/js/story.js` — text choreography
 - `frontend/js/cosmos.js` — WebGL dust, glow and particle lettering
 - `frontend/js/overture.js` — the entrance
