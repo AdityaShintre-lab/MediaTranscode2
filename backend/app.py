@@ -566,7 +566,7 @@ def delete_job(job_id):
 
 @app.get("/api/download/<job_id>")
 def download(job_id):
-    job = owned_job(job_id, request.args.get("owner_key", ""))
+    job = owned_job(job_id, request.headers.get("X-Owner-Key", ""))
     if not job or job["status"] != "Done":
         return jsonify(error="This converted video is not ready."), 404
     path = CONVERTED / job["output"]
