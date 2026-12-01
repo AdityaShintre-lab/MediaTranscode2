@@ -299,7 +299,7 @@ async function pollJobs() {
   polling = true;
   try {
     const started = Date.now();
-    const latest = await apiJson("/api/jobs?owner_key=" + encodeURIComponent(ownerKey));
+    const latest = await apiJson("/api/jobs", {headers: {"X-Owner-Key": ownerKey}});
     // A restarted server forgets its queue; don't leave those jobs spinning forever.
     // (Only judge jobs that existed before this poll began; a poll that started earlier can't list them.)
     const known = new Set(latest.map(job => job.id));
