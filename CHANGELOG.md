@@ -35,3 +35,6 @@ Changes in this branch only. Production main is not modified.
 
 - Added a server-wide active-job cap to prevent the in-memory queue growing without bound.
 - Added an FFmpeg integration-test warning cleanup (closing subprocess output streams) and queued-job cancel coverage.
+
+- Added upload progress reporting and a cancel-upload control.
+- Added a draft release readiness checklist for manual tests, hosting, legal review and rollback.
