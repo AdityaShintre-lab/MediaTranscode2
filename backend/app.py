@@ -233,23 +233,31 @@ def run_ffmpeg(command, job_id, total_duration):
     timer = threading.Timer(timeout_seconds, kill_if_timed_out)
     timer.daemon = True
     timer.start()
-    for line in process.stdout:
-        if line.startswith("out_time_ms="):
-            try:
-                current = int(line.split("=", 1)[1])
-                progress = min(99, int(current / max(total_duration, 1) * 100))
-                with lock:
-                    jobs[job_id]["progress"] = max(jobs[job_id]["progress"], progress)
-            except ValueError:
-                pass
-        elif line.strip() and not re.match(r"^[a-z_0-9]+=", line):
-            notes.append(line.strip())
-    code = process.wait()
-    timer.cancel()
+    try:
+        for line in process.stdout:
+            if line.startswith("out_time_ms="):
+                try:
+                    current = int(line.split("=", 1)[1])
+                    progress = min(99, int(current / max(total_duration, 1) * 100))
+                    with lock:
+                        if job_id in jobs:
+                            jobs[job_id]["progress"] = max(jobs[job_id]["progress"], progress)
+                except ValueError:
+                    pass
+            elif line.strip() and not re.match(r"^[a-z_0-9]+=", line):
+                notes.append(line.strip())
+        code = process.wait()
+    finally:
+        timer.cancel()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if process.stdout:
+            process.stdout.close()
+        with lock:
+            active_processes.pop(job_id, None)
     if timed_out.is_set():
         notes.append("FFmpeg exceeded its processing time limit.")
-    with lock:
-        active_processes.pop(job_id, None)
     return code, notes
 
 
