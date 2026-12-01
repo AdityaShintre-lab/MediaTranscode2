@@ -327,10 +327,10 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
 
         output_size_mb = round(output.stat().st_size / (1024 * 1024), 2)
         original_size_mb = jobs[job_id]["size"]
-        saved_percent = round((1 - output_size_mb / original_size_mb) * 100, 1) if original_size_mb else 0
+        size_change_percent = round((1 - output_size_mb / original_size_mb) * 100, 1) if original_size_mb else 0
         with lock:
             jobs[job_id].update(status="Done", progress=100, output=output.name,
-                                 output_size=output_size_mb, saved_percent=saved_percent)
+                                 output_size=output_size_mb, size_change_percent=size_change_percent)
     except FileNotFoundError:
         with lock:
             jobs[job_id].update(status="Failed", error="FFmpeg/FFprobe not found. Install FFmpeg and add it to PATH.")
