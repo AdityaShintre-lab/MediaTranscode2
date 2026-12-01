@@ -25,11 +25,11 @@ Production branch: main (protected by workflow; do not modify)
 - [x] Draft FFprobe validation of video stream and duration
 - [x] Draft upload size cap, IP rate limit and duration cap
 - [x] Draft FFmpeg processing timeout
-- [ ] Privacy/retention notice and automatic cleanup
+- [x] Draft privacy/retention notice and source cleanup; output cleanup is configured in Render
 - [ ] Security review of API routes and CORS
 
 ## Phase 3 — Reliability
-- [ ] Better FFmpeg failure reporting
+- [x] Better FFmpeg failure reporting (basic FFmpeg output in failed job message)
 - [x] Draft cancel queued/processing jobs
 - [ ] Accurate progress (avoid fake progress)
 - [x] Draft bounded worker pool
