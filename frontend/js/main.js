@@ -122,4 +122,8 @@ function finish(force) {
 function leave(withSound) { Sound.set(withSound); if (withSound) Sound.unlock(); labelSound(); overture ? overture.player.leave() : finish(false); }
 $('enter-sound').addEventListener('click', () => leave(true));
 $('enter-quiet').addEventListener('click', () => leave(false));
+$('skip-intro')?.addEventListener('click', () => {
+  finish(true);
+  $('app').scrollIntoView({behavior: 'instant', block: 'start'});
+});
 addEventListener('keydown', event => { if (event.key === 'Escape' && overture) leave(Sound.on); });
