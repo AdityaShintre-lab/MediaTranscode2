@@ -8,6 +8,7 @@ import shutil
 import mimetypes
 import threading
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from collections import deque, defaultdict
 from pathlib import Path
 from flask import Flask, jsonify, request, send_file, send_from_directory
@@ -40,6 +41,7 @@ def env_number(name, default, cast=int):
 #                       jobs after that many hours, and delete each source upload once converted.
 SERVE_FRONTEND = os.environ.get("SERVE_FRONTEND", "1") != "0"
 MAX_CONCURRENT_JOBS = max(1, env_number("MAX_CONCURRENT_JOBS", 2))
+JOB_EXECUTOR = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_JOBS, thread_name_prefix="transcode")
 CLEANUP_AFTER_HOURS = env_number("CLEANUP_AFTER_HOURS", 0, float)
 
 # Windows can map these to the wrong type in its registry, which makes browsers
@@ -349,11 +351,13 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
             convert(job_id, source, output, preset, enhance, operation, compression, target_size_mb)
         finally:
             with lock:
-                finished = jobs[job_id]["status"] == "Done"
+                current = jobs.get(job_id)
+                finished = current and current["status"] == "Done"
+                still_exists = current is not None
             if not finished:
                 output.unlink(missing_ok=True)  # drop a partial file from a failed conversion
-            if CLEANUP_AFTER_HOURS:
-                source.unlink(missing_ok=True)  # the upload is no longer needed
+            if CLEANUP_AFTER_HOURS or not still_exists:
+                source.unlink(missing_ok=True)  # source no longer needed or deleted
 
 
 def purge_old_files():
@@ -488,10 +492,7 @@ def upload():
         created[job_id] = time.time()
         snapshot = dict(jobs[job_id])
 
-    thread = threading.Thread(
-        target=run_job, args=(job_id, source, output, preset, enhance, operation, compression, target_size_mb), daemon=True
-    )
-    thread.start()
+    JOB_EXECUTOR.submit(run_job, job_id, source, output, preset, enhance, operation, compression, target_size_mb)
     return jsonify(snapshot), 201
 
 
