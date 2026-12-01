@@ -85,7 +85,7 @@ function renderJobs() {
       <div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div>
       <span class="status ${esc(job.status)}">${esc(job.status)}</span>
       <span class="video-meta"> · ${esc(job.operation === "compress" ? "Compression · " + (job.compression || "Balanced") : job.preset)}</span>
-      ${job.status === "Done" ? `<p><a class="job-link" href="${esc(apiUrl("/api/download/" + job.id))}">Download MP4</a></p>` : ""}
+      ${job.status === "Done" ? `<p><a class="job-link" href="${esc(apiUrl("/api/download/" + job.id))}">Download MP4</a></p><p class="video-meta">Output: ${readableSize(job.output_size || 0)} · ${job.saved_percent >= 0 ? job.saved_percent : 0}% size change</p>` : ""}
       ${job.status === "Processing" ? "" : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete video</button>`}
       ${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}
     </article>`).join("") : list.length
@@ -177,6 +177,7 @@ $("upload-form").addEventListener("submit", async event => {
     jobs.set(result.id, result);
     renderJobs();
     $("upload-form").reset();
+    updateOperationControls();
     $("file-picked").textContent = "";
     $("form-message").textContent = operation === "compress" ? "Upload complete. Compression has started." : "Upload complete. Conversion has started.";
     toast("Your video has been added to the queue.");
