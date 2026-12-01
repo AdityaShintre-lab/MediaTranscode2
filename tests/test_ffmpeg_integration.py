@@ -55,7 +55,7 @@ class FFmpegIntegrationTests(unittest.TestCase):
             deadline = time.time() + 60
             latest = {}
             while time.time() < deadline:
-                listed = self.client.get("/api/jobs", query_string={"owner_key": self.owner})
+                listed = self.client.get("/api/jobs", headers={"X-Owner-Key": self.owner})
                 latest = {job["id"]: job for job in listed.json}
                 if all(latest.get(job_id, {}).get("status") in ("Done", "Failed", "Cancelled") for job_id in ids):
                     break
