@@ -125,13 +125,14 @@ function renderJobs() {
       ${job.status === "Done" ? `<p><a class="job-link" href="#" data-download-job="${esc(job.id)}">Download MP4</a></p><p class="video-meta">Output: ${readableSize(job.output_size || 0)} · ${job.size_change_percent >= 0 ? (job.size_change_percent + "% smaller") : (Math.abs(job.size_change_percent) + "% larger")}</p>` : ""}
       ${job.status === "Processing" || job.status === "Queued" ? `<button class="delete-video" type="button" data-cancel-job="${esc(job.id)}">Cancel</button>` : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete video</button>`}
       ${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}
+      ${job.notice ? `<p class="job-notice">${esc(job.notice)}</p>` : ""}
     </article>`).join("") : list.length
     ? `<div class="empty-state">${icon("library", "empty-icon")}<h3>No clips found</h3><p>Try another search or upload a new video.</p><button class="primary" data-go="upload">Upload a clip</button></div>`
     : `<div class="empty-state">${icon("library", "empty-icon")}<h3>Your library is waiting</h3><p>Upload a video to start your first conversion.</p><button class="primary" data-go="upload">Upload a clip</button></div>`;
 
   $("queue-list").innerHTML = list.length ? list.map(job => `
     <article class="queue-card">
-      <div class="queue-icon">${icon("play")}</div><div class="queue-info"><h4>${esc(job.filename)}</h4><p>${esc(job.operation === "compress" ? "Compress · " + (job.compression || "Balanced") : job.preset + " MP4")} · ${readableSize(job.size)}</p><div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div><span class="status ${esc(job.status)}">${esc(job.status)}</span>${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}</div>
+      <div class="queue-icon">${icon("play")}</div><div class="queue-info"><h4>${esc(job.filename)}</h4><p>${esc(job.operation === "compress" ? "Compress · " + (job.compression || "Balanced") : job.preset + " MP4")} · ${readableSize(job.size)}</p><div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div><span class="status ${esc(job.status)}">${esc(job.status)}</span>${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}${job.notice ? `<p class="job-notice">${esc(job.notice)}</p>` : ""}</div>
       <div class="queue-right"><b>${job.progress}%</b><p>${job.status === "Done" ? `<a class="job-link" href="#" data-download-job="${esc(job.id)}">Download</a>` : ""}</p>${job.status === "Processing" || job.status === "Queued" ? `<button class="delete-video" type="button" data-cancel-job="${esc(job.id)}">Cancel</button>` : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete</button>`}</div>
     </article>`).join("") : `<div class="empty-state compact">${icon("clock", "empty-icon")}<h3>No active conversions</h3><p>When you upload a clip, its progress will appear here.</p><button class="primary" data-go="upload">Upload a clip</button></div>`;
 }
