@@ -23,6 +23,12 @@ html:not(.js) .overture{display:none}
 .overture.is-leaving .overture-actions{opacity:0;pointer-events:none;transition-duration:.25s}
 .overture-actions .quiet{color:#fff;text-shadow:0 1px 12px #000,0 0 3px #000}
 .overture.is-gone{display:none}
+.skip-intro{position:fixed;z-index:1002;top:max(22px,env(safe-area-inset-top));right:5vw;display:none;align-items:center;gap:10px;padding:10px 16px;border:1px solid #ffffff55;border-radius:999px;background:#080a1fcc;color:#fff;font:500 13px/1 var(--text);letter-spacing:.02em;cursor:pointer;backdrop-filter:blur(12px);transition:background .2s,border-color .2s,opacity .3s}
+.skip-intro:hover{background:#292044e8;border-color:var(--ember)}
+.is-entering .skip-intro{display:flex}
+.intro-skipped .skip-intro{display:none}
+.intro-skipped .immersive-intro,.intro-skipped .stage,.intro-skipped .cosmos{display:none}
+.intro-skipped .app-shell{opacity:1;transform:none}
 /* Solid cover until either renderer has drawn its first frame */
 .overture::before{content:"";position:absolute;inset:0;background:var(--void);transition:opacity .9s linear;z-index:-2}
 .overture.is-playing::before{opacity:0}
