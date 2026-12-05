@@ -75,6 +75,7 @@ const started = performance.now();
 const stage = $('stage'), stageFilm = $('stage-film'), frameEl = $('app-frame');
 let veil = -1, tilt = '', parallax = '';
 function frame(d, dt, real) {
+  if (root.classList.contains('intro-skipped')) return;
   film.seek(d.film);
   story.update(d.progress);
 
@@ -131,6 +132,7 @@ function skipIntro() {
   behind.forEach(el => { el.inert = false; });
   entered = true;
   film.video.pause();
+  frameEl.style.transform = 'none';
   $('app').scrollIntoView({ behavior: 'instant', block: 'start' });
 }
 $('enter-sound').addEventListener('click', () => leave(true));
