@@ -120,6 +120,25 @@ function finish(force) {
   enterSite();
 }
 function leave(withSound) { Sound.set(withSound); if (withSound) Sound.unlock(); labelSound(); overture ? overture.player.leave() : finish(false); }
+function skipIntro() {
+  if (overture && cosmos) overture.dispose();
+  overture = null;
+  Sound.set(false);
+  labelSound();
+  loader.classList.add('is-playing', 'is-leaving', 'is-gone');
+  root.classList.remove('is-entering');
+  root.classList.add('intro-skipped', 'in-workspace');
+  behind.forEach(el => { el.inert = false; });
+  entered = true;
+  film.video.pause();
+  $('app').scrollIntoView({ behavior: 'instant', block: 'start' });
+}
 $('enter-sound').addEventListener('click', () => leave(true));
 $('enter-quiet').addEventListener('click', () => leave(false));
-addEventListener('keydown', event => { if (event.key === 'Escape' && overture) leave(Sound.on); });
+$('skip-intro').addEventListener('click', skipIntro);
+addEventListener('keydown', event => {
+  if (event.key === 'Escape') {
+    if (overture) leave(Sound.on);
+    else if (!root.classList.contains('intro-skipped')) skipIntro();
+  }
+});
