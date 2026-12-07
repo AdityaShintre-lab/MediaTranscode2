@@ -47,6 +47,7 @@ language, set **Health Check Path** to `/api/health`, and add the environment va
 | `CORS_ORIGINS` | `https://your-project.vercel.app` | **Yes** | Websites allowed to call the API. Comma-separate several, e.g. a custom domain too. Scheme and host only, no path. |
 | `SERVE_FRONTEND` | `0` | Set by `render.yaml` | API only; the frontend is on Vercel. |
 | `MAX_CONCURRENT_JOBS` | `1` | Set by `render.yaml` | How many FFmpeg conversions run at once. Others wait as "Queued". |
+| `COMPRESSION_MEMORY_PROFILE` | `1` | Low-memory source-resolution compression up to 1920×1080 (either orientation). Set `0` only after testing a higher-memory instance. |
 | `MAX_ACTIVE_JOBS` | `20` | Default | Maximum queued + processing jobs across all visitors. |
 | `MAX_VIDEO_DURATION_SECONDS` | `3600` | Default | Maximum accepted video duration (one hour). |
 | `TRUST_PROXY` | `1` | Set by `render.yaml` | Trust one reverse-proxy hop so per-IP upload limits use the client IP on Render. |
