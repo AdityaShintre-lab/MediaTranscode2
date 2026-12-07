@@ -159,8 +159,8 @@
               </div>
               <div id="compression-controls" hidden>
                 <label for="compression" style="display:block;margin-top:16px">Compression level</label>
-                <select id="compression"><option value="light">Light · Keep more quality</option><option value="balanced" selected>Balanced · Recommended</option><option value="strong">Strong · Smaller file</option><option value="target">Target file size · Approximate</option></select>
-                <div id="target-size-field" hidden style="margin-top:14px"><label for="target-size-mb">Desired size (MB)</label><input id="target-size-mb" type="number" min="1" max="500" step="1" value="50" style="display:block;width:100%;margin-top:8px;padding:12px;border-radius:10px;border:1px solid var(--line);background:#0c1026;color:var(--star)"><small class="form-note">This is an approximate target. Actual size may differ, and quality depends on your source video.</small></div>
+                <select id="compression"><option value="light">Light · Keep more quality</option><option value="balanced" selected>Balanced · Recommended</option><option value="strong">Strong · Smaller file</option><option value="target">Target file size · Approximate</option><option value="strict">Fit under file size · Verified limit</option></select>
+                <div id="target-size-field" hidden style="margin-top:14px"><label for="target-size-mb">Desired size (MB)</label><input id="target-size-mb" type="number" min="1" max="500" step="1" value="50" style="display:block;width:100%;margin-top:8px;padding:12px;border-radius:10px;border:1px solid var(--line);background:#0c1026;color:var(--star)"><small class="form-note">Approximate mode estimates your output. Verified limit checks the finished file and may take longer (videos up to 5 minutes).</small></div>
                 <div class="form-note">Compression keeps the source resolution and re-encodes to MP4. Smaller files may lose visual quality.</div>
               </div>
             </div>
@@ -187,7 +187,7 @@
           </div>
           <div class="form-card settings-card"><div><b>Workspace name</b><p class="muted">My Workspace</p></div><div><b>Maximum upload size</b><p class="muted">500 MB per upload · Up to 1 hour video duration</p></div><div><b>Queue capacity</b><p class="muted">A limited number of active and queued jobs to protect server resources</p></div><div><b>Supported formats</b><p class="muted">MP4, MOV, MKV → MP4</p></div><div><b>Conversion engine</b><p class="muted">FFmpeg runs on the processing server</p></div><div><b>File retention</b><p class="muted">Source is removed after the requested jobs finish. Hosted outputs are configured to expire after about 6 hours; local development may retain files until manually removed.</p></div><div><b>Job session</b><p class="muted">Your job list is linked to this browser tab session. Closing the tab or server restart may make jobs unavailable.</p></div></div>
         </section>
-        <footer>MediaTranscode <span>·</span> Made for your media workflow · <a href="./privacy.html">Privacy</a> · <a href="./terms.html">Terms</a></footer>
+        <footer>MediaTranscode <span>·</span> Made for your media workflow · <a href="./privacy.html">Privacy</a> · <a href="./terms.html">Terms</a> · <a href="./compress-video-to-size.html">Compression guide</a></footer>
       </main>
     </div>
   </div>

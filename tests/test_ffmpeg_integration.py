@@ -67,6 +67,14 @@ class FFmpegIntegrationTests(unittest.TestCase):
                 output = CONVERTED / latest[job_id]["output"]
                 self.assertTrue(output.exists(), f"Output missing: {output}")
                 self.assertGreater(output.stat().st_size, 0)
+                if extra.get("compression") == "strict":
+                    self.assertLessEqual(output.stat().st_size, int(extra["target_size_mb"]) * 1024 * 1024)
+                    probe = subprocess.run(
+                        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                         "stream=width,height", "-of", "csv=p=0", str(output)],
+                        capture_output=True, text=True, check=True, timeout=30,
+                    )
+                    self.assertEqual(probe.stdout.strip(), "320,240")
                 source_size = len(extra.get("video_bytes", self.video_bytes))
                 expected_change = round((1 - output.stat().st_size / source_size) * 100, 1)
                 self.assertEqual(latest[job_id]["size_change_percent"], expected_change)
@@ -104,6 +112,9 @@ class FFmpegIntegrationTests(unittest.TestCase):
         finally:
             if os.path.exists(odd_video):
                 os.remove(odd_video)
+
+    def test_strict_compression_respects_limit_and_preserves_resolution(self):
+        self.run_upload({"operation": "compress", "compression": "strict", "target_size_mb": "1"})
 
     def test_balanced_compression_creates_mp4(self):
         self.run_upload({"operation": "compress", "preset": "480p", "compression": "balanced"})

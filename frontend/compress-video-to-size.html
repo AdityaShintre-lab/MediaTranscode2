@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Learn how to get a video under a file-size limit and check that the result still looks and sounds good.">
+  <title>How to compress a video under a specific size · MediaTranscode2</title>
+  <style>
+    :root { color-scheme: dark; font: 17px/1.65 system-ui, sans-serif; background: #080915; color: #eeeefe; }
+    body { max-width: 720px; padding: 2rem 1.1rem; margin: 0 auto; }
+    a { color: #c4b0ff; } h1, h2 { line-height: 1.2; } section { margin-block: 2rem; }
+    .note { border-inline-start: 3px solid #b7a2ff; padding-inline-start: 1rem; }
+  </style>
+</head>
+<body>
+  <header><a href="/">MediaTranscode2</a></header>
+  <main>
+    <h1>How to get a video under a file-size limit</h1>
+    <p>Start with the upload limit wherever you’re sending the file. A 25 MB attachment limit is a useful example, but actual limits vary by service. Check the destination before exporting.</p>
+    <section>
+      <h2>Keep the detail your viewers actually need</h2>
+      <p>For slides, screen recordings and subtitles, check that small text is readable before lowering resolution. For moving footage, watch a fast scene after export: blockiness or smearing there matters more than how a still frame looks. If the clip is long, trimming dead air can save more than another round of compression.</p>
+    </section>
+    <section>
+      <h2>Choose a target and leave room</h2>
+      <ol>
+        <li>In the workspace choose <strong>Compress video</strong> and select your MP4, MOV or MKV.</li>
+        <li>Choose <strong>Target file size</strong>. If the destination caps files at 25 MB, try 23 MB first.</li>
+        <li>Check the final size, then play the beginning, a fast scene and the ending. Keep the original for another export.</li>
+      </ol>
+      <p class="note">File-size targets can be approximate. Check your downloaded file against the destination’s limit rather than assuming the number entered is a guarantee.</p>
+    </section>
+    <section>
+      <h2>Why a longer video looks worse at the same size</h2>
+      <p>A fixed file-size budget has to cover the entire clip, including audio. A 5-minute clip has about one-fifth the available bitrate of a 1-minute clip at the same target size. Lowering resolution can help in that case, but it won’t restore missing detail in an already blurred source.</p>
+    </section>
+  </main>
+  <footer><a href="/privacy.html">Privacy</a> · <a href="/terms.html">Terms</a></footer>
+</body>
+</html>

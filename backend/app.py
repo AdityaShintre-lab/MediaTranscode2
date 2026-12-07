@@ -87,6 +87,7 @@ upload_attempts = defaultdict(deque)
 OWNER_KEY_MIN_LENGTH = 48
 UPLOAD_RATE_LIMIT = 4
 UPLOAD_RATE_WINDOW_SECONDS = 600
+STRICT_MAX_DURATION_SECONDS = 300
 MAX_VIDEO_DURATION_SECONDS = env_number("MAX_VIDEO_DURATION_SECONDS", 60 * 60)
 slots = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
 ALLOWED = {".mp4", ".mov", ".mkv"}
@@ -234,6 +235,8 @@ def video_info(path):
     is_hdr = color_transfer in ("smpte2084", "arib-std-b67")
     return {
         "duration": round(duration, 1),
+        "duration_exact": duration,
+        "has_audio": any(s.get("codec_type") == "audio" for s in data.get("streams", [])),
         "width": width,
         "height": height,
         "rotation": rotation,
@@ -352,6 +355,17 @@ def run_ffmpeg(command, job_id, total_duration):
     return code, notes
 
 
+def strict_video_bitrate(cap_bytes, duration, has_audio):
+    # Reserve space for the MP4 container and encoder variability before picking a rate.
+    usable_bytes = int(cap_bytes * 0.97) - 24_576
+    if duration <= 0:
+        raise JobError("Could not determine the video's duration.")
+    bitrate = int(usable_bytes * 8 / duration) - (128_000 if has_audio else 0)
+    if bitrate < 102_000:
+        raise JobError("That size is too small for this video's duration. Choose a larger limit.")
+    return bitrate
+
+
 def convert(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0):
     source, output = Path(source), Path(output)
     try:
@@ -365,9 +379,19 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         enhancement_applied = False
         compression_settings = {"light": ("24", "veryfast"), "balanced": ("28", "veryfast"), "strong": ("32", "veryfast")}
         target_video_bitrate = None
+        strict_cap_bytes = None
         if operation == "compress":
             if compression in compression_settings:
                 crf, encode_preset = compression_settings[compression]
+            elif compression == "strict":
+                if not (1 <= target_size_mb <= 500):
+                    raise JobError("Choose a strict limit between 1 MB and 500 MB.")
+                duration = info["duration_exact"]
+                if duration > STRICT_MAX_DURATION_SECONDS:
+                    raise JobError("The strict-size preview supports videos up to 5 minutes.")
+                strict_cap_bytes = int(target_size_mb * 1024 * 1024)
+                target_video_bitrate = strict_video_bitrate(strict_cap_bytes, duration, info["has_audio"])
+                crf, encode_preset = None, "medium"
             elif compression == "target":
                 if not target_size_mb or target_size_mb <= 0:
                     raise JobError("Enter a target file size greater than zero.")
@@ -431,7 +455,12 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         encoder_attempts = []
         if operation == "compress":
             if target_video_bitrate:
-                encoder_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", encode_preset, "-b:v", str(target_video_bitrate), "-maxrate", str(int(target_video_bitrate * 1.25)), "-bufsize", str(int(target_video_bitrate * 2))]
+                def capped_rate_args(rate):
+                    return ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", encode_preset,
+                            "-b:v", str(rate), "-maxrate", str(int(rate * 1.25)), "-bufsize", str(rate * 2)]
+                encoder_args = capped_rate_args(target_video_bitrate)
+                if strict_cap_bytes is not None:
+                    encoder_args += ["-threads", "2"]
             else:
                 encoder_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", encode_preset, "-crf", crf]
             encoder_attempts.append(("libx264", encoder_args))
@@ -467,11 +496,31 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 jobs[job_id]["progress"] = 0
                 jobs[job_id]["encoder_fallback"] = True
 
+        if strict_cap_bytes is not None and output.is_file() and output.stat().st_size > strict_cap_bytes:
+            # Only one retry. Prefer a clear failure over returning an oversized "success".
+            video_bitrate = min(
+                int(target_video_bitrate * 0.92),
+                int(target_video_bitrate * strict_cap_bytes * 0.94 / output.stat().st_size),
+            )
+            if video_bitrate < 102_000:
+                raise JobError("Could not fit this video under the limit. Choose a larger limit.")
+            if is_cancelled(job_id):
+                raise JobCancelled()
+            output.unlink(missing_ok=True)
+            code, _ = run_ffmpeg(command_prefix + capped_rate_args(video_bitrate)
+                                 + ["-threads", "2"] + command_suffix, job_id, total)
+            if code == CANCELLED or is_cancelled(job_id):
+                raise JobCancelled()
+            if code != 0 or not output.is_file() or output.stat().st_size > strict_cap_bytes:
+                raise JobError("Could not fit this video under the limit. Choose a larger limit.")
+
         validation_error = validate_output(output, info)
         if validation_error:
             app.logger.warning("Output validation failed for job %s: %s", job_id, validation_error)
             raise JobError("The converted file was incomplete. Please try again.")
         output_size_bytes = output.stat().st_size
+        if strict_cap_bytes is not None and output_size_bytes > strict_cap_bytes:
+            raise JobError("Could not fit this video under the limit. Choose a larger limit.")
         output_size_mb = round(output_size_bytes / (1024 * 1024), 2)
         with lock:
             job = jobs.get(job_id)
@@ -567,6 +616,10 @@ if SERVE_FRONTEND:
         return send_from_directory(FRONTEND, name)
 
 
+    @app.get("/compress-video-to-size.html")
+    def compression_guide():
+        return send_from_directory(FRONTEND, "compress-video-to-size.html")
+
     @app.get("/privacy.html")
     @app.get("/terms.html")
     @app.get("/robots.txt")
@@ -660,9 +713,9 @@ def upload():
         selected_presets = [preset]
     if operation not in ("convert", "compress"):
         return jsonify(error="Choose a valid operation."), 400
-    if operation == "compress" and compression not in ("light", "balanced", "strong", "target"):
+    if operation == "compress" and compression not in ("light", "balanced", "strong", "target", "strict"):
         return jsonify(error="Choose a valid compression profile."), 400
-    if operation == "compress" and compression == "target" and not (1 <= target_size_mb <= 500):
+    if operation == "compress" and compression in ("target", "strict") and not (1 <= target_size_mb <= 500):
         return jsonify(error="Target size must be between 1 MB and 500 MB."), 400
     extension = Path(video.filename).suffix.lower()
     if extension not in ALLOWED:
@@ -700,6 +753,15 @@ def upload():
             original_source.unlink(missing_ok=True)
             return jsonify(error="That target size is too small for this video's duration. Choose a larger target size."), 400
 
+    if operation == "compress" and compression == "strict":
+        try:
+            if details["duration_exact"] > STRICT_MAX_DURATION_SECONDS:
+                raise JobError("The strict-size preview supports videos up to 5 minutes.")
+            strict_video_bitrate(int(target_size_mb * 1024 * 1024), details["duration_exact"], details["has_audio"])
+        except JobError as error:
+            original_source.unlink(missing_ok=True)
+            return jsonify(error=str(error)), 400
+
     job_snapshots = []
     jobs_to_submit = []
     presets_to_process = selected_presets if operation == "convert" else [preset]
@@ -722,7 +784,7 @@ def upload():
                 "id": job_id, "group_id": upload_id, "source_file": source.name,
                 "filename": safe_name, "size": source_size,
                 "preset": selected_preset, "operation": operation, "compression": compression if operation == "compress" else "",
-                "target_size_mb": target_size_mb if compression == "target" else 0,
+                "target_size_mb": target_size_mb if compression in ("target", "strict") else 0,
                 "status": "Queued", "progress": 0,
                 "duration": details["duration"], "resolution": details["resolution"],
                 "input_width": details.get("width", 0), "input_height": details.get("height", 0),

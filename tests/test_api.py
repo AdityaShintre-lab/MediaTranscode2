@@ -2,6 +2,7 @@ import io
 import os
 import threading
 import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -100,6 +101,38 @@ class MediaTranscodeAPITests(unittest.TestCase):
         self.assertIn("recognized", response.json["error"])
         probe.assert_called_once()
 
+    def test_strict_retry_is_bounded_and_never_publishes_an_oversize_file(self):
+        cap = 1024 * 1024
+        job_id = "strict-test-job"
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "in.mp4"
+            output = Path(temp) / "out.mp4"
+            source.write_bytes(b"fixture")
+            info = {"duration": 10, "duration_exact": 10, "width": 640, "height": 360, "has_audio": False}
+
+            for sizes, expected in [([cap + 1024, cap], "Done"), ([cap + 1024, cap + 1], "Failed")]:
+                with self.subTest(expected=expected):
+                    with lock:
+                        jobs[job_id] = {"id": job_id, "status": "Processing"}
+                    attempts = iter(sizes)
+
+                    def encode(*_args):
+                        with output.open("wb") as stream:
+                            stream.truncate(next(attempts))
+                        return 0, []
+
+                    try:
+                        with patch("backend.app.video_info", return_value=info), patch(
+                            "backend.app.run_ffmpeg", side_effect=encode
+                        ) as run, patch("backend.app.validate_output", return_value=None):
+                            convert(job_id, source, output, "480p", operation="compress", compression="strict", target_size_mb=1)
+                        self.assertEqual(jobs[job_id]["status"], expected)
+                        self.assertEqual(run.call_count, 2)
+                        self.assertEqual(output.is_file(), expected == "Done")
+                    finally:
+                        with lock:
+                            jobs.pop(job_id, None)
+
     def test_health_endpoint(self):
         response = self.client.get("/api/health")
         self.assertEqual(response.status_code, 200)
@@ -107,7 +140,7 @@ class MediaTranscodeAPITests(unittest.TestCase):
 
     @unittest.skipUnless(SERVE_FRONTEND, "Frontend is disabled")
     def test_public_frontend_files_are_served(self):
-        for path in ("/privacy.html", "/terms.html", "/robots.txt", "/sitemap.xml"):
+        for path in ("/privacy.html", "/terms.html", "/robots.txt", "/sitemap.xml", "/compress-video-to-size.html"):
             with self.subTest(path=path), self.client.get(path) as response:
                 self.assertEqual(response.status_code, 200)
                 if path.endswith(".html"):
