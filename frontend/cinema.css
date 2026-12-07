@@ -27,7 +27,7 @@ html:not(.js) .overture{display:none}
 .skip-intro:hover{background:#292044e8;border-color:var(--ember)}
 .is-entering .skip-intro{display:flex}
 .intro-skipped .skip-intro{display:none}
-.intro-skipped .immersive-intro,.intro-skipped .stage,.intro-skipped .cosmos{display:none}
+.intro-skipped .immersive-intro,.intro-skipped .stage,.intro-skipped .cosmos,.intro-skipped .overture{display:none}
 .intro-skipped .app-shell{opacity:1;transform:none}
 /* Solid cover until either renderer has drawn its first frame */
 .overture::before{content:"";position:absolute;inset:0;background:var(--void);transition:opacity .9s linear;z-index:-2}
