@@ -2,6 +2,7 @@ import io
 import os
 import threading
 import tempfile
+import time
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -9,7 +10,7 @@ from unittest.mock import patch
 from backend.app import (
     app, OWNER_KEY_MIN_LENGTH, jobs, created, lock, owner_key_hash,
     video_info, convert, source_refcounts, release_source_reference, validate_output,
-    active_processes, run_ffmpeg, SERVE_FRONTEND, upload_attempts,
+    active_processes, run_ffmpeg, run_job, RetrySource, retry_sources, SERVE_FRONTEND, upload_attempts,
 )
 
 
@@ -67,6 +68,92 @@ class MediaTranscodeAPITests(unittest.TestCase):
                 finally:
                     with lock:
                         jobs.pop(job_id, None)
+
+    def test_retry_reuses_source_once_and_only_for_owner(self):
+        job_id = "synthetic-retry-test"
+        info = {"width": 640, "height": 360, "duration": 1}
+        headers = {"X-Owner-Key": self.owner_key}
+        with tempfile.TemporaryDirectory() as dirname:
+            source, output = Path(dirname) / "input.mp4", Path(dirname) / "output.mp4"
+            source.write_bytes(b"synthetic fixture")
+            with lock:
+                jobs[job_id] = {"id": job_id, "status": "Queued", "owner_hash": owner_key_hash(self.owner_key)}
+                source_refcounts[source.name] = 1
+
+            def encode(*_args):
+                output.write_bytes(b"mock output")
+                return 0, []
+
+            try:
+                with patch("backend.app.video_info", return_value=info), patch(
+                    "backend.app.run_ffmpeg", return_value=(1, ["Resource temporarily unavailable"])
+                ):
+                    run_job(job_id, source, output, "480p")
+                self.assertTrue(source.is_file())
+                listed = self.client.get("/api/jobs", headers=headers).json
+                self.assertGreater(listed[0]["retry_until"], time.time())
+
+                path = f"/api/jobs/{job_id}/retry"
+                other = self.client.post(path, headers={"X-Owner-Key": "b" * OWNER_KEY_MIN_LENGTH})
+                self.assertEqual(other.status_code, 404)
+                with patch("backend.app.MAX_ACTIVE_JOBS", 0):
+                    self.assertEqual(self.client.post(path, headers=headers).status_code, 429)
+                with patch("backend.app.JOB_EXECUTOR.submit") as submit:
+                    queued = self.client.post(path, headers=headers)
+                    self.assertEqual(queued.status_code, 202)
+                    self.assertEqual(queued.json["id"], job_id)
+                    self.assertNotIn("retry_until", queued.json)
+                    self.assertEqual(self.client.post(path, headers=headers).status_code, 409)
+                    submit.assert_called_once()
+
+                worker, *args = submit.call_args.args
+                with patch("backend.app.video_info", return_value=info), patch(
+                    "backend.app.run_ffmpeg", side_effect=encode
+                ), patch("backend.app.validate_output", return_value=None):
+                    worker(*args, **submit.call_args.kwargs)
+                self.assertEqual(jobs[job_id]["status"], "Done")
+                self.assertFalse(source.exists())
+                self.assertNotIn(source.name, source_refcounts)
+                self.assertEqual(self.client.post(path, headers=headers).status_code, 409)
+            finally:
+                with lock:
+                    retry_sources.pop(job_id, None)
+                    jobs.pop(job_id, None)
+                    created.pop(job_id, None)
+                    source_refcounts.pop(source.name, None)
+
+    def test_unretryable_error_and_expired_source_do_not_offer_retry(self):
+        job_id = "synthetic-retry-expiry"
+        headers = {"X-Owner-Key": self.owner_key}
+        with tempfile.TemporaryDirectory() as dirname:
+            source, output = Path(dirname) / "input.mp4", Path(dirname) / "output.mp4"
+            source.write_bytes(b"synthetic fixture")
+            with lock:
+                jobs[job_id] = {"id": job_id, "status": "Queued", "owner_hash": owner_key_hash(self.owner_key)}
+                source_refcounts[source.name] = 1
+            try:
+                with patch("backend.app.video_info", return_value={"width": 640, "height": 360, "duration": 1}), patch(
+                    "backend.app.run_ffmpeg", return_value=(1, ["Invalid input"])
+                ):
+                    run_job(job_id, source, output, "480p")
+                self.assertEqual(jobs[job_id]["status"], "Failed")
+                self.assertFalse(source.exists())
+                self.assertNotIn(job_id, retry_sources)
+
+                source.write_bytes(b"synthetic expired fixture")
+                with lock:
+                    source_refcounts[source.name] = 1
+                    retry_sources[job_id] = RetrySource(source, output, ("480p",), source.stat().st_size, time.time() - 10)
+                resp = self.client.post(f"/api/jobs/{job_id}/retry", headers=headers)
+                self.assertEqual(resp.status_code, 409)
+                self.assertFalse(source.exists())
+                self.assertNotIn(job_id, retry_sources)
+            finally:
+                with lock:
+                    retry_sources.pop(job_id, None)
+                    jobs.pop(job_id, None)
+                    created.pop(job_id, None)
+                    source_refcounts.pop(source.name, None)
 
     def test_private_api_responses_are_not_cacheable(self):
         with self.client.get("/api/jobs", headers={"X-Owner-Key": self.owner_key}) as response:

@@ -104,6 +104,12 @@ function readableSize(mb) {
   return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb.toFixed(1)} MB`;
 }
 
+const retryPending = new Set();
+const retryable = job => job?.status === "Failed" && Number(job.retry_until) > Date.now() / 1000;
+const retryAction = job => retryable(job)
+  ? `<button class="job-link" type="button" data-retry-job="${esc(job.id)}"${retryPending.has(job.id) ? " disabled" : ""}>Retry</button>`
+  : "";
+
 function renderJobs() {
   const list = [...jobs.values()].reverse();
   $("queue-count").textContent = list.filter(job => job.status === "Queued" || job.status === "Processing").length;
@@ -124,6 +130,7 @@ function renderJobs() {
       <span class="video-meta"> · ${esc(job.operation === "compress" ? "Compression · " + (job.compression || "Balanced") : job.preset)}</span>
       ${job.status === "Done" ? `<p><a class="job-link" href="#" data-download-job="${esc(job.id)}">Download MP4</a></p><p class="video-meta">Output: ${readableSize(job.output_size || 0)} · ${job.size_change_percent >= 0 ? (job.size_change_percent + "% smaller") : (Math.abs(job.size_change_percent) + "% larger")}</p>` : ""}
       ${job.status === "Processing" || job.status === "Queued" ? `<button class="delete-video" type="button" data-cancel-job="${esc(job.id)}">Cancel</button>` : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete video</button>`}
+      ${retryAction(job)}
       ${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}
       ${job.notice ? `<p class="job-notice">${esc(job.notice)}</p>` : ""}
     </article>`).join("") : list.length
@@ -133,11 +140,11 @@ function renderJobs() {
   $("queue-list").innerHTML = list.length ? list.map(job => `
     <article class="queue-card">
       <div class="queue-icon">${icon("play")}</div><div class="queue-info"><h4>${esc(job.filename)}</h4><p>${esc(job.operation === "compress" ? "Compress · " + (job.compression || "Balanced") : job.preset + " MP4")} · ${readableSize(job.size)}</p><div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div><span class="status ${esc(job.status)}">${esc(job.status)}</span>${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}${job.notice ? `<p class="job-notice">${esc(job.notice)}</p>` : ""}</div>
-      <div class="queue-right"><b>${job.progress}%</b><p>${job.status === "Done" ? `<a class="job-link" href="#" data-download-job="${esc(job.id)}">Download</a>` : ""}</p>${job.status === "Processing" || job.status === "Queued" ? `<button class="delete-video" type="button" data-cancel-job="${esc(job.id)}">Cancel</button>` : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete</button>`}</div>
+      <div class="queue-right"><b>${job.progress}%</b>${retryAction(job)}<p>${job.status === "Done" ? `<a class="job-link" href="#" data-download-job="${esc(job.id)}">Download</a>` : ""}</p>${job.status === "Processing" || job.status === "Queued" ? `<button class="delete-video" type="button" data-cancel-job="${esc(job.id)}">Cancel</button>` : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete</button>`}</div>
     </article>`).join("") : `<div class="empty-state compact">${icon("clock", "empty-icon")}<h3>No active conversions</h3><p>When you upload a clip, its progress will appear here.</p><button class="primary" data-go="upload">Upload a clip</button></div>`;
 }
 
-// Delete actions are delegated because library and queue cards are re-rendered.
+// Job actions are delegated because library and queue cards are re-rendered.
 document.addEventListener("click", async event => {
   const downloadLink = event.target.closest("[data-download-job]");
   if (downloadLink) {
@@ -163,6 +170,32 @@ document.addEventListener("click", async event => {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) { toast(error.message); }
     finally { downloadLink.textContent = "Download MP4"; }
+    return;
+  }
+  const retryButton = event.target.closest("[data-retry-job]");
+  if (retryButton) {
+    const id = retryButton.dataset.retryJob;
+    if (retryPending.has(id)) return;
+    if (!retryable(jobs.get(id))) {
+      renderJobs();
+      toast("The original upload is no longer available to retry.");
+      return;
+    }
+    retryPending.add(id);
+    renderJobs();
+    try {
+      const job = await apiJson("/api/jobs/" + encodeURIComponent(id) + "/retry", {
+        method: "POST", headers: {"X-Owner-Key": ownerKey},
+      });
+      jobs.set(id, {...job, localAdded: Date.now()});
+      toast("Retry queued using the original upload.");
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      retryPending.delete(id);
+      renderJobs();
+      pollJobs();
+    }
     return;
   }
   const cancelButton = event.target.closest("[data-cancel-job]");
@@ -310,7 +343,9 @@ async function pollJobs() {
         job.error = "The server restarted and lost this job. Please upload the file again.";
       }
     });
-    latest.forEach(job => jobs.set(job.id, job));
+    latest.forEach(job => {
+      if ((jobs.get(job.id)?.localAdded ?? 0) <= started) jobs.set(job.id, job);
+    });
     renderJobs();
     if (hasActiveJobs()) {
       setTimeout(() => { polling = false; pollJobs(); }, 1200);
