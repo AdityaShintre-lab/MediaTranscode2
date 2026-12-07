@@ -15,6 +15,10 @@ from flask import Flask, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+from google.auth import exceptions as google_auth_errors
+from google.auth.transport.requests import Request as GoogleRequest
+from google.oauth2 import id_token
+
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
 
@@ -58,7 +62,10 @@ app = Flask(__name__)
 if os.environ.get("TRUST_PROXY", "0") == "1":
     # Render's proxy sets the forwarded headers; trust one hop only in hosted deployment.
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
-app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
+FREE_MAX_FILE_BYTES = 500 * 1024 * 1024
+# Leave bounded space for multipart metadata; the file has its own exact limit.
+app.config["MAX_CONTENT_LENGTH"] = FREE_MAX_FILE_BYTES + 1024 * 1024
+GOOGLE_CLIENT_ID = os.environ.get("LARGE_UPLOAD_PREVIEW_GOOGLE_CLIENT_ID", "").strip()
 
 jobs = {}
 created = {}  # job id -> time the job was created, used only for cleanup
@@ -580,6 +587,40 @@ def health():
     })
 
 
+@app.get("/api/upload-policy")
+def upload_policy():
+    return jsonify(
+        free_max_file_bytes=FREE_MAX_FILE_BYTES,
+        large_uploads_available=False,
+        preview_google_client_id=GOOGLE_CLIENT_ID or None,
+    )
+
+
+def google_transport(url, method="GET", body=None, headers=None, **_kwargs):
+    return GoogleRequest()(url, method=method, body=body, headers=headers, timeout=5)
+
+
+@app.post("/api/large-uploads/sign-in")
+def large_upload_sign_in():
+    # This preview verifies identity only. It grants no entitlement and accepts no file.
+    if not GOOGLE_CLIENT_ID:
+        return jsonify(error="Large-upload sign-in is not available."), 503
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token or len(token) > 8192 or any(c.isspace() for c in token):
+        return jsonify(error="Sign in to continue."), 401
+    if not upload_rate_allowed(request.remote_addr or "unknown"):
+        return jsonify(error="Too many attempts. Try again in a few minutes."), 429
+    try:
+        claims = id_token.verify_oauth2_token(token, google_transport, GOOGLE_CLIENT_ID)
+        if not claims.get("sub"):
+            return jsonify(error="Could not verify sign-in. Try again."), 401
+    except google_auth_errors.TransportError:
+        return jsonify(error="Google sign-in is temporarily unavailable."), 503
+    except (ValueError, google_auth_errors.GoogleAuthError):
+        return jsonify(error="Could not verify sign-in. Try again."), 401
+    return jsonify(signed_in=True, large_uploads_available=False)
+
+
 @app.post("/api/upload")
 def upload():
     # Apply admission limits before Flask reads the multipart body.
@@ -606,6 +647,11 @@ def upload():
         return jsonify(error="Your browser session key is missing. Refresh the page and try again."), 400
     if not video or not video.filename:
         return jsonify(error="Choose a video first."), 400
+    video.stream.seek(0, os.SEEK_END)
+    file_bytes = video.stream.tell()
+    video.stream.seek(0)
+    if file_bytes > FREE_MAX_FILE_BYTES:
+        return too_large(None)
     if preset not in PRESETS or any(p not in PRESETS for p in selected_presets):
         return jsonify(error="Choose valid output quality presets."), 400
     if len(set(selected_presets)) != len(selected_presets):
@@ -780,7 +826,10 @@ def download(job_id):
 
 @app.errorhandler(413)
 def too_large(_error):
-    return jsonify(error="File is larger than the 500 MB limit."), 413
+    return jsonify(
+        error="Free uploads are limited to 500 MB. Larger uploads are not available yet.",
+        code="file_too_large",
+    ), 413
 
 
 # Every error leaves the API as JSON, never as an HTML page, so the frontend can always read it.

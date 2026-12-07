@@ -203,11 +203,52 @@ document.addEventListener("click", async event => {
 $("search").addEventListener("input", renderJobs);
 $("status-filter").addEventListener("change", renderJobs);
 
+const FREE_MAX_FILE_BYTES = 500 * 1024 * 1024;
+let signInButtonReady = false;
+let loadingLargeUploadPolicy = false;
+function showLargeUploadPanel() {
+  const panel = $("large-upload-panel");
+  panel.hidden = false;
+  if (signInButtonReady || loadingLargeUploadPolicy) return;
+  loadingLargeUploadPolicy = true;
+  $("large-upload-status").textContent = "Free uploads are limited to 500 MB. Larger uploads aren’t available yet.";
+  apiJson("/api/upload-policy").then(async policy => {
+    if (!policy.preview_google_client_id) return;
+    await new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "https://accounts.google.com/gsi/client";
+      script.onload = resolve;
+      script.onerror = reject;
+      document.head.append(script);
+    });
+    window.google.accounts.id.initialize({
+      client_id: policy.preview_google_client_id,
+      auto_select: false,
+      callback: async ({credential}) => {
+        try {
+          await apiJson("/api/large-uploads/sign-in", {
+            method: "POST", headers: {Authorization: `Bearer ${credential}`},
+          });
+          $("large-upload-status").textContent = "Signed in for the preview. Larger uploads aren’t enabled yet.";
+        } catch (error) {
+          $("large-upload-status").textContent = error.message;
+        }
+      },
+    });
+    window.google.accounts.id.renderButton($("large-upload-sign-in"), {theme: "outline", size: "large"});
+    signInButtonReady = true;
+  }).catch(() => {
+    $("large-upload-status").textContent = "Large-upload sign-in isn’t available right now. You can use a file up to 500 MB without signing in.";
+  }).finally(() => { loadingLargeUploadPolicy = false; });
+}
+
 const fileInput = $("video-file");
 const dropZone = $("drop-zone");
 fileInput.addEventListener("change", () => {
   const file = fileInput.files[0];
   $("file-picked").textContent = file ? `${file.name} · ${readableSize(file.size / 1024 / 1024)}` : "";
+  if (file && file.size > FREE_MAX_FILE_BYTES) showLargeUploadPanel();
+  else $("large-upload-panel").hidden = true;
 });
 ["dragenter","dragover"].forEach(eventName => dropZone.addEventListener(eventName, event => {
   event.preventDefault(); dropZone.classList.add("dragging");
@@ -238,7 +279,10 @@ $("upload-form").addEventListener("submit", async event => {
   event.preventDefault();
   const file = fileInput.files[0];
   if (!file) return $("form-message").textContent = "Please choose a video file.";
-  if (file.size > 500 * 1024 * 1024) return $("form-message").textContent = "This file is larger than 500 MB.";
+  if (file.size > FREE_MAX_FILE_BYTES) {
+    showLargeUploadPanel();
+    return $("form-message").textContent = "Choose a file up to 500 MB for a free upload.";
+  }
   const operation = $("operation").value;
   const qualities = selectedQuality();
   if (operation === "convert" && qualities.length === 0) {

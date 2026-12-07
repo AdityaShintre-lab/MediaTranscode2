@@ -43,6 +43,63 @@ class MediaTranscodeAPITests(unittest.TestCase):
         self.assertEqual(response.status_code, 429)
         parse.assert_not_called()
 
+    def test_public_policy_does_not_require_login(self):
+        with patch("backend.app.GOOGLE_CLIENT_ID", ""):
+            response = self.client.get("/api/upload-policy")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["free_max_file_bytes"], 500 * 1024 * 1024)
+        self.assertFalse(response.json["large_uploads_available"])
+        self.assertIsNone(response.json["preview_google_client_id"])
+
+    def test_preview_is_disabled_without_client_id(self):
+        with patch("backend.app.GOOGLE_CLIENT_ID", ""):
+            response = self.client.post("/api/large-uploads/sign-in")
+        self.assertEqual(response.status_code, 503)
+
+    def test_preview_rejects_missing_credentials(self):
+        with patch("backend.app.GOOGLE_CLIENT_ID", "test-client"), patch(
+            "backend.app.id_token.verify_oauth2_token"
+        ) as verifier:
+            response = self.client.post("/api/large-uploads/sign-in")
+        self.assertEqual(response.status_code, 401)
+        verifier.assert_not_called()
+
+    def test_preview_rejects_invalid_credentials(self):
+        with patch("backend.app.GOOGLE_CLIENT_ID", "test-client"), patch(
+            "backend.app.id_token.verify_oauth2_token", side_effect=ValueError("invalid")
+        ):
+            response = self.client.post("/api/large-uploads/sign-in", headers={"Authorization": "Bearer test-token"})
+        self.assertEqual(response.status_code, 401)
+
+    def test_verified_preview_sign_in_does_not_enable_large_uploads(self):
+        with patch("backend.app.GOOGLE_CLIENT_ID", "test-client"), patch(
+            "backend.app.id_token.verify_oauth2_token", return_value={"sub": "test-subject"}
+        ) as verifier:
+            response = self.client.post("/api/large-uploads/sign-in", headers={"Authorization": "Bearer test-token"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json, {"signed_in": True, "large_uploads_available": False})
+        self.assertEqual(verifier.call_args.args[2], "test-client")
+
+    def test_free_cap_is_applied_to_actual_file_before_processing(self):
+        with patch("backend.app.FREE_MAX_FILE_BYTES", 4), patch("backend.app.video_info") as probe:
+            response = self.client.post("/api/upload", data={
+                "video": (io.BytesIO(b"12345"), "clip.mp4"), "owner_key": self.owner_key,
+            })
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.json["code"], "file_too_large")
+        probe.assert_not_called()
+
+    def test_file_at_free_cap_passes_size_check_without_google(self):
+        with patch("backend.app.FREE_MAX_FILE_BYTES", 4), patch(
+            "backend.app.video_info", side_effect=ValueError("sample is not a video")
+        ) as probe:
+            response = self.client.post("/api/upload", data={
+                "video": (io.BytesIO(b"1234"), "clip.mp4"), "owner_key": self.owner_key,
+            })
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("recognized", response.json["error"])
+        probe.assert_called_once()
+
     def test_health_endpoint(self):
         response = self.client.get("/api/health")
         self.assertEqual(response.status_code, 200)

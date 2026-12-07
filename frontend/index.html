@@ -138,6 +138,12 @@
         <section class="page" id="upload-page">
           <div class="page-intro"><span class="eyebrow">Add to your workspace</span><h2>Upload a new clip</h2><p>Choose a video and select the output quality you need.</p></div>
           <form id="upload-form">
+            <div class="form-card" id="large-upload-panel" hidden>
+              <b>Larger files</b>
+              <p id="large-upload-status" role="status">Free uploads are limited to 500 MB.</p>
+              <div id="large-upload-sign-in"></div>
+              <button class="quiet" type="button" data-go="settings">See plans</button>
+            </div>
             <label class="drop-zone" id="drop-zone">
               <input class="visually-hidden" type="file" id="video-file" accept=".mp4,.mov,.mkv,video/mp4,video/quicktime,video/x-matroska">
               <span class="upload-symbol"><svg class="ico" aria-hidden="true"><use href="#i-up"/></svg></span><strong>Drop your video here</strong><span class="muted">or <u>browse files</u> from your computer</span><small>MP4, MOV or MKV, up to 500 MB</small>
@@ -175,6 +181,10 @@
 
         <section class="page" id="settings-page">
           <div class="page-intro"><span class="eyebrow">Workspace</span><h2>Settings</h2><p>A few details about your local MediaTranscode setup.</p></div>
+          <div class="form-card settings-card" aria-label="Upload plans">
+            <div><b>Free · Available now</b><p class="muted">Up to 500 MB per file. No account required.</p></div>
+            <div><b>Pro · Planned</b><p class="muted">Sign-in and a higher limit for larger video compression. Not available to purchase yet.</p></div>
+          </div>
           <div class="form-card settings-card"><div><b>Workspace name</b><p class="muted">My Workspace</p></div><div><b>Maximum upload size</b><p class="muted">500 MB per upload · Up to 1 hour video duration</p></div><div><b>Queue capacity</b><p class="muted">A limited number of active and queued jobs to protect server resources</p></div><div><b>Supported formats</b><p class="muted">MP4, MOV, MKV → MP4</p></div><div><b>Conversion engine</b><p class="muted">FFmpeg runs on the processing server</p></div><div><b>File retention</b><p class="muted">Source is removed after the requested jobs finish. Hosted outputs are configured to expire after about 6 hours; local development may retain files until manually removed.</p></div><div><b>Job session</b><p class="muted">Your job list is linked to this browser tab session. Closing the tab or server restart may make jobs unavailable.</p></div></div>
         </section>
         <footer>MediaTranscode <span>·</span> Made for your media workflow · <a href="./privacy.html">Privacy</a> · <a href="./terms.html">Terms</a></footer>
