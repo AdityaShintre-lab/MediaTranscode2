@@ -58,6 +58,10 @@ class MediaTranscodeAPITests(unittest.TestCase):
                         convert(job_id, source, output, "480p", operation="compress",
                                 compression="target", target_size_mb=5)
                     self.assertEqual(run.call_count, 2)
+                    for call in run.call_args_list:
+                        cmd = call.args[0]
+                        self.assertEqual(cmd[cmd.index("-preset") + 1], "superfast")
+                        self.assertEqual(cmd[cmd.index("-maxrate") + 1], cmd[cmd.index("-b:v") + 1])
                     self.assertEqual(jobs[job_id]["status"], expected)
                     self.assertEqual(output.is_file(), expected == "Done")
                 finally:

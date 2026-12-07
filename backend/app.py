@@ -267,7 +267,8 @@ def target_bitrate(limit, info):
 def target_encoder_args(rate, preset):
     return [
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", preset,
-        "-b:v", str(rate), "-maxrate", str(int(rate * 1.25)), "-bufsize", str(rate * 2),
+        # Limit brief bitrate bursts so the first pass is less likely to exceed the file cap.
+        "-b:v", str(rate), "-maxrate", str(rate), "-bufsize", str(rate // 2),
     ]
 
 
@@ -404,7 +405,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                     raise JobError("Enter a target file size greater than zero.")
                 target_cap = target_limit_bytes(target_size_mb)
                 target_video_bitrate = target_bitrate(target_cap, info)
-                crf, encode_preset = None, "veryfast"
+                crf, encode_preset = None, "superfast"
             else:
                 raise JobError("Choose a valid compression mode.")
         else:
