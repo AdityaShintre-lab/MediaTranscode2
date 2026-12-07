@@ -8,7 +8,7 @@ from unittest.mock import patch
 from backend.app import (
     app, OWNER_KEY_MIN_LENGTH, jobs, created, lock, owner_key_hash,
     video_info, convert, source_refcounts, release_source_reference, validate_output,
-    active_processes, run_ffmpeg, SERVE_FRONTEND,
+    active_processes, run_ffmpeg, SERVE_FRONTEND, upload_attempts,
 )
 
 
@@ -16,6 +16,32 @@ class MediaTranscodeAPITests(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
         self.owner_key = "a" * OWNER_KEY_MIN_LENGTH
+
+    def tearDown(self):
+        with lock:
+            upload_attempts.clear()
+
+    def test_private_api_responses_are_not_cacheable(self):
+        with self.client.get("/api/jobs", headers={"X-Owner-Key": self.owner_key}) as response:
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+
+    def test_rate_limit_rejects_before_parsing_upload_body(self):
+        with patch("backend.app.upload_rate_allowed", return_value=False), patch(
+            "werkzeug.wrappers.Request._load_form_data", side_effect=AssertionError("Upload body was parsed")
+        ) as parse:
+            response = self.client.post("/api/upload", data={"video": (io.BytesIO(b"fixture"), "clip.mp4")})
+        self.assertEqual(response.status_code, 429)
+        parse.assert_not_called()
+
+    def test_full_queue_rejects_before_parsing_upload_body(self):
+        with patch("backend.app.MAX_ACTIVE_JOBS", 0), patch(
+            "werkzeug.wrappers.Request._load_form_data", side_effect=AssertionError("Upload body was parsed")
+        ) as parse:
+            response = self.client.post("/api/upload", data={"video": (io.BytesIO(b"fixture"), "clip.mp4")})
+        self.assertEqual(response.status_code, 429)
+        parse.assert_not_called()
 
     def test_health_endpoint(self):
         response = self.client.get("/api/health")
