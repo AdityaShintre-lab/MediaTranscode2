@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="intro-skipped in-workspace">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -13,23 +13,23 @@
   <meta name="twitter:card" content="summary">
   <meta name="theme-color" content="#03040b">
   <link rel="icon" href="/assets/media/icon.svg" type="image/svg+xml">
-  <script>document.documentElement.classList.add('js')</script>
   <script src="/assets/config.js"></script>
   <link rel="preload" href="/assets/fonts/mona-sans.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="/assets/media/still-01.webp" as="image">
   <link rel="stylesheet" href="/assets/style.css">
   <link rel="stylesheet" href="/assets/cinema.css">
-  <script src="/assets/vendor/gsap.min.js" defer></script>
-  <script src="/assets/vendor/ScrollTrigger.min.js" defer></script>
   <script type="module" src="/assets/script.js"></script>
-  <script type="module" src="/assets/js/main.js"></script>
+  <script type="module">
+    if (new URLSearchParams(location.search).get('intro') === '1') {
+      import('/assets/js/intro-entry.js').catch(console.error);
+    }
+  </script>
 </head>
 <body>
 
   <!-- The film: fixed behind everything, driven by scroll (js/film.js) -->
   <div class="stage" id="stage" aria-hidden="true">
     <div class="stage-film" id="stage-film">
-      <img class="stage-still is-on" src="/assets/media/still-01.webp" alt="">
+      <img class="stage-still is-on" data-src="/assets/media/still-01.webp" alt="">
       <video id="film" muted playsinline preload="none" disablepictureinpicture disableremoteplayback tabindex="-1"></video>
     </div>
     <div class="stage-veil"></div>
@@ -118,6 +118,7 @@
         <p class="side-label second-label">Preferences</p>
         <button class="nav-item" data-page="presets"><svg class="ico" aria-hidden="true"><use href="#i-preset"/></svg> Preset Profiles</button>
         <button class="nav-item" data-page="settings"><svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg> Settings</button>
+        <a class="quiet intro-link" href="?intro=1">Play cinematic intro</a>
         <div class="sidebar-bottom"><div class="avatar">MT</div><div><b>My Workspace</b><small>Personal plan</small></div><span class="dots" aria-hidden="true">•••</span></div>
       </aside>
 
