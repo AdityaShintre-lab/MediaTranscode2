@@ -169,7 +169,10 @@ def handle_cors_preflight():
 
 
 @app.after_request
-def add_cors_headers(response):
+def add_response_headers(response):
+    if request.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
     # Runs for every response, including JSON error responses, so the browser can read them.
     origin = request.headers.get("Origin")
     if origin and origin_allowed(origin):
@@ -579,6 +582,13 @@ def health():
 
 @app.post("/api/upload")
 def upload():
+    # Apply admission limits before Flask reads the multipart body.
+    if not upload_rate_allowed(request.remote_addr or "unknown"):
+        return jsonify(error="Too many uploads from this connection. Please wait 10 minutes before trying again."), 429
+    with lock:
+        active_count = sum(1 for job in jobs.values() if job["status"] in ("Queued", "Processing"))
+    if active_count >= MAX_ACTIVE_JOBS:
+        return jsonify(error="The conversion queue is full right now. Please wait for a job to finish and try again."), 429
     video = request.files.get("video")
     preset = request.form.get("preset", "720p")
     selected_presets = [p for p in request.form.get("presets", "").split(",") if p]
@@ -594,12 +604,6 @@ def upload():
     owner_key = request.form.get("owner_key", "")
     if len(owner_key) < OWNER_KEY_MIN_LENGTH:
         return jsonify(error="Your browser session key is missing. Refresh the page and try again."), 400
-    if not upload_rate_allowed(request.remote_addr or "unknown"):
-        return jsonify(error="Too many uploads from this connection. Please wait 10 minutes before trying again."), 429
-    with lock:
-        active_count = sum(1 for job in jobs.values() if job["status"] in ("Queued", "Processing"))
-    if active_count >= MAX_ACTIVE_JOBS:
-        return jsonify(error="The conversion queue is full right now. Please wait for a job to finish and try again."), 429
     if not video or not video.filename:
         return jsonify(error="Choose a video first."), 400
     if preset not in PRESETS or any(p not in PRESETS for p in selected_presets):
