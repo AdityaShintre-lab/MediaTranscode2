@@ -2,6 +2,7 @@ import io
 import os
 import threading
 import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -20,6 +21,48 @@ class MediaTranscodeAPITests(unittest.TestCase):
     def tearDown(self):
         with lock:
             upload_attempts.clear()
+
+    def test_oversized_compression_is_rejected_before_queueing(self):
+        with patch("backend.app.COMPRESSION_MEMORY_PROFILE", True), patch(
+            "backend.app.video_info", return_value={"duration": 10, "width": 3840, "height": 2160}
+        ), patch("backend.app.JOB_EXECUTOR.submit") as submit:
+            response = self.client.post("/api/upload", data={
+                "video": (io.BytesIO(b"fixture"), "sample.mp4"),
+                "owner_key": self.owner_key, "operation": "compress", "compression": "balanced",
+            })
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("1080p or lower", response.json["error"])
+        submit.assert_not_called()
+
+    def test_target_refuses_a_file_one_byte_over_five_mb_after_retry(self):
+        for after_retry, expected in ((5_000_000, "Done"), (5_000_001, "Failed")):
+            with self.subTest(after_retry=after_retry), tempfile.TemporaryDirectory() as temp:
+                job_id = "target-size-test"
+                source = Path(temp) / "in.mp4"
+                output = Path(temp) / "out.mp4"
+                source.write_bytes(b"fixture")
+                sizes = iter((5_000_001, after_retry))
+                info = {"duration": 10, "width": 640, "height": 360, "has_audio": False}
+
+                def encode(*_args):
+                    with output.open("wb") as stream:
+                        stream.truncate(next(sizes))
+                    return 0, []
+
+                with lock:
+                    jobs[job_id] = {"id": job_id, "status": "Processing"}
+                try:
+                    with patch("backend.app.video_info", return_value=info), patch(
+                        "backend.app.run_ffmpeg", side_effect=encode
+                    ) as run, patch("backend.app.validate_output", return_value=None):
+                        convert(job_id, source, output, "480p", operation="compress",
+                                compression="target", target_size_mb=5)
+                    self.assertEqual(run.call_count, 2)
+                    self.assertEqual(jobs[job_id]["status"], expected)
+                    self.assertEqual(output.is_file(), expected == "Done")
+                finally:
+                    with lock:
+                        jobs.pop(job_id, None)
 
     def test_private_api_responses_are_not_cacheable(self):
         with self.client.get("/api/jobs", headers={"X-Owner-Key": self.owner_key}) as response:

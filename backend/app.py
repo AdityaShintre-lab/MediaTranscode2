@@ -9,6 +9,7 @@ import mimetypes
 import threading
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, localcontext
 from collections import deque, defaultdict
 from pathlib import Path
 from flask import Flask, jsonify, request, send_file, send_from_directory
@@ -227,12 +228,47 @@ def video_info(path):
     is_hdr = color_transfer in ("smpte2084", "arib-std-b67")
     return {
         "duration": round(duration, 1),
+        "duration_exact": duration,
+        "has_audio": any(stream.get("codec_type") == "audio" for stream in data.get("streams", [])),
         "width": width,
         "height": height,
         "rotation": rotation,
         "is_hdr": is_hdr,
         "resolution": f'{width or "?"} × {height or "?"}'
     }
+
+
+COMPRESSION_MEMORY_PROFILE = os.environ.get("COMPRESSION_MEMORY_PROFILE", "1") != "0"
+
+
+def require_supported_compression_size(info):
+    if COMPRESSION_MEMORY_PROFILE and (max(info["width"], info["height"]) > 1920
+                                       or min(info["width"], info["height"]) > 1080):
+        raise JobError("Preserving this video's resolution needs more memory. "
+                       "Choose Convert video and select 1080p or lower, then compress that copy.")
+
+
+def target_limit_bytes(size_mb):
+    with localcontext(rounding=ROUND_DOWN):
+        return int(Decimal(str(size_mb)) * 1_000_000)
+
+
+def target_bitrate(limit, info):
+    duration = info.get("duration_exact", info["duration"])
+    if duration <= 0:
+        raise JobError("Could not read video duration to calculate target-size compression.")
+    rate = int((int(limit * 0.97) - 24_576) * 8 / duration)
+    rate -= 128_000 if info.get("has_audio", True) else 0
+    if rate < 102_000:
+        raise JobError("The target size is too small for this video duration. Choose a larger target size.")
+    return rate
+
+
+def target_encoder_args(rate, preset):
+    return [
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", preset,
+        "-b:v", str(rate), "-maxrate", str(int(rate * 1.25)), "-bufsize", str(rate * 2),
+    ]
 
 
 def ffmpeg_has_filters(*filter_names):
@@ -358,18 +394,16 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         enhancement_applied = False
         compression_settings = {"light": ("24", "veryfast"), "balanced": ("28", "veryfast"), "strong": ("32", "veryfast")}
         target_video_bitrate = None
+        target_cap = None
         if operation == "compress":
+            require_supported_compression_size(info)
             if compression in compression_settings:
                 crf, encode_preset = compression_settings[compression]
             elif compression == "target":
                 if not target_size_mb or target_size_mb <= 0:
                     raise JobError("Enter a target file size greater than zero.")
-                if info["duration"] <= 0:
-                    raise JobError("Could not read video duration to calculate target-size compression.")
-                total_bitrate = int(target_size_mb * 1024 * 1024 * 8 / info["duration"])
-                if total_bitrate < 230_000:
-                    raise JobError("The target size is too small for this video duration. Choose a larger target size.")
-                target_video_bitrate = total_bitrate - 128_000
+                target_cap = target_limit_bytes(target_size_mb)
+                target_video_bitrate = target_bitrate(target_cap, info)
                 crf, encode_preset = None, "veryfast"
             else:
                 raise JobError("Choose a valid compression mode.")
@@ -405,9 +439,14 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
 
         command_prefix = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-protocol_whitelist", "file", "-f", input_demuxer(source), "-i", str(source)
+            "-protocol_whitelist", "file", "-f", input_demuxer(source),
         ]
-        if operation == "compress":
+        if operation == "compress" and COMPRESSION_MEMORY_PROFILE:
+            command_prefix += ["-threads", "1", "-filter_threads", "1"]
+        command_prefix += ["-i", str(source)]
+        if operation == "compress" and (
+            not COMPRESSION_MEMORY_PROFILE or info["width"] % 2 or info["height"] % 2
+        ):
             video_filters = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
         if video_filters:
             command_prefix += ["-vf", video_filters]
@@ -422,12 +461,16 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         # Native Windows builds may have Intel Quick Sync. Try it first, but always
         # retry with the portable CPU encoder if the driver/device is unavailable.
         encoder_attempts = []
+        memory_args = (
+            ["-threads", "1", "-x264-params", "rc-lookahead=4:sync-lookahead=0:ref=1"]
+            if COMPRESSION_MEMORY_PROFILE else []
+        )
         if operation == "compress":
             if target_video_bitrate:
-                encoder_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", encode_preset, "-b:v", str(target_video_bitrate), "-maxrate", str(int(target_video_bitrate * 1.25)), "-bufsize", str(int(target_video_bitrate * 2))]
+                encoder_args = target_encoder_args(target_video_bitrate, encode_preset)
             else:
                 encoder_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", encode_preset, "-crf", crf]
-            encoder_attempts.append(("libx264", encoder_args))
+            encoder_attempts.append(("libx264", encoder_args + memory_args))
         else:
             if os.name == "nt":
                 encoder_attempts.append(("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "20"]))
@@ -460,12 +503,33 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 jobs[job_id]["progress"] = 0
                 jobs[job_id]["encoder_fallback"] = True
 
+        if target_cap is not None and output.is_file() and output.stat().st_size > target_cap:
+            retry_rate = min(
+                int(target_video_bitrate * 0.92),
+                int(target_video_bitrate * target_cap * 0.92 / output.stat().st_size),
+            )
+            if retry_rate < 102_000:
+                raise JobError("Could not fit this video under the target. Choose a larger size.")
+            if is_cancelled(job_id):
+                raise JobCancelled()
+            output.unlink(missing_ok=True)
+            code, _ = run_ffmpeg(
+                command_prefix + target_encoder_args(retry_rate, encode_preset) + memory_args + command_suffix,
+                job_id, total,
+            )
+            if code == CANCELLED or is_cancelled(job_id):
+                raise JobCancelled()
+            if code != 0 or not output.is_file() or output.stat().st_size > target_cap:
+                raise JobError("Could not fit this video under the target. Choose a larger size.")
+
         validation_error = validate_output(output, info)
         if validation_error:
             app.logger.warning("Output validation failed for job %s: %s", job_id, validation_error)
             raise JobError("The converted file was incomplete. Please try again.")
         output_size_bytes = output.stat().st_size
-        output_size_mb = round(output_size_bytes / (1024 * 1024), 2)
+        if target_cap is not None and output_size_bytes > target_cap:
+            raise JobError("Could not fit this video under the target. Choose a larger size.")
+        output_size_mb = round(output_size_bytes / (1_000_000 if target_cap is not None else 1024 * 1024), 2)
         with lock:
             job = jobs.get(job_id)
             if not job or job.get("status") != "Processing":
@@ -598,8 +662,11 @@ def upload():
     operation = request.form.get("operation", "convert")
     compression = request.form.get("compression", "balanced")
     try:
-        target_size_mb = float(request.form.get("target_size_mb", "0") or 0)
-    except ValueError:
+        target_value = request.form.get("target_size_mb", "0") or "0"
+        target_size_mb = Decimal(target_value)
+        if not target_size_mb.is_finite():
+            raise ValueError("Non-finite size")
+    except (InvalidOperation, ValueError):
         return jsonify(error="Target size must be a valid number of megabytes."), 400
     owner_key = request.form.get("owner_key", "")
     if len(owner_key) < OWNER_KEY_MIN_LENGTH:
@@ -648,11 +715,19 @@ def upload():
         original_source.unlink(missing_ok=True)
         return jsonify(error=f"Videos longer than {MAX_VIDEO_DURATION_SECONDS // 3600} hours are not currently supported."), 400
 
-    if operation == "compress" and compression == "target" and details.get("duration", 0) > 0:
-        estimated_total_bitrate = int(target_size_mb * 1024 * 1024 * 8 / details["duration"])
-        if estimated_total_bitrate < 230_000:
+    if operation == "compress":
+        try:
+            require_supported_compression_size(details)
+        except JobError as error:
             original_source.unlink(missing_ok=True)
-            return jsonify(error="That target size is too small for this video's duration. Choose a larger target size."), 400
+            return jsonify(error=str(error)), 422
+
+    if operation == "compress" and compression == "target":
+        try:
+            target_bitrate(target_limit_bytes(target_size_mb), details)
+        except JobError as error:
+            original_source.unlink(missing_ok=True)
+            return jsonify(error=str(error)), 400
 
     job_snapshots = []
     jobs_to_submit = []
@@ -676,7 +751,7 @@ def upload():
                 "id": job_id, "group_id": upload_id, "source_file": source.name,
                 "filename": safe_name, "size": source_size,
                 "preset": selected_preset, "operation": operation, "compression": compression if operation == "compress" else "",
-                "target_size_mb": target_size_mb if compression == "target" else 0,
+                "target_size_mb": float(target_size_mb) if compression == "target" else 0,
                 "status": "Queued", "progress": 0,
                 "duration": details["duration"], "resolution": details["resolution"],
                 "input_width": details.get("width", 0), "input_height": details.get("height", 0),
