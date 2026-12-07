@@ -51,7 +51,7 @@ language, set **Health Check Path** to `/api/health`, and add the environment va
 | `MAX_ACTIVE_JOBS` | `20` | Default | Maximum queued + processing jobs across all visitors. |
 | `MAX_VIDEO_DURATION_SECONDS` | `3600` | Default | Maximum accepted video duration (one hour). |
 | `TRUST_PROXY` | `1` | Set by `render.yaml` | Trust one reverse-proxy hop so per-IP upload limits use the client IP on Render. |
-| `CLEANUP_AFTER_HOURS` | `6` | Set by `render.yaml` | Deletes finished files and jobs after this many hours. Source uploads are deleted once all outputs from that upload finish. `0` disables expiry cleanup. |
+| `CLEANUP_AFTER_HOURS` | `6` | Set by `render.yaml` | Deletes finished files and jobs after this many hours. Source uploads are deleted once their last processing attempt and any short retry window finish. `0` disables expiry cleanup. |
 | `DATA_DIR` | e.g. `/data` | Optional | Only if you attach a persistent disk; set it to the disk's mount path. |
 | `PORT` | (leave alone) | Provided by Render | The Docker command binds to it automatically. |
 
@@ -142,3 +142,7 @@ Windows automatically.
   disk unless a persistent disk is deliberately configured. Restarts, deploys, and free-instance sleep can
   lose jobs and outputs.
 - **Jobs are in memory.** They do not survive restarts (by design, see the Render notes above).
+
+### Retrying a temporary processing failure
+
+The job owner can retry once without uploading again when the worker reports a temporary processing error and the input is still available. The API retains those original uploads for up to ten minutes on the same instance, without copying them. At most eight failed jobs are eligible and their unique retained files share a 500 MiB cap. Cancelled jobs, invalid files, unsupported resolutions, and failures to fit the target are not retried. Delete removes a retained source when nothing else needs it. A Render restart or another worker host can lose the job and its source; this is not cross-host recovery.

@@ -1,3 +1,4 @@
+import errno
 import os
 import re
 import hashlib
@@ -11,6 +12,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, localcontext
 from collections import deque, defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from flask import Flask, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
@@ -40,7 +42,7 @@ def env_number(name, default, cast=int):
 # CORS_ORIGINS=...      Comma-separated sites allowed to call this API from a browser.
 # MAX_CONCURRENT_JOBS   How many FFmpeg conversions run at once; extra uploads wait as "Queued".
 # CLEANUP_AFTER_HOURS   0 = keep files forever (local). >0 = delete finished files and old
-#                       jobs after that many hours, and delete each source upload once converted.
+#                       jobs after that many hours; retry sources have a separate short TTL.
 SERVE_FRONTEND = os.environ.get("SERVE_FRONTEND", "1") != "0"
 MAX_CONCURRENT_JOBS = max(1, env_number("MAX_CONCURRENT_JOBS", 2))
 MAX_ACTIVE_JOBS = max(MAX_CONCURRENT_JOBS, env_number("MAX_ACTIVE_JOBS", 20))
@@ -64,7 +66,8 @@ app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
 jobs = {}
 created = {}  # job id -> time the job was created, used only for cleanup
 active_processes = {}
-source_refcounts = {}  # source filename -> number of submitted output workers still owning it
+source_refcounts = {}  # source filename -> worker reservations plus temporary retry leases
+retry_sources = {}  # job ID -> temporary local retry lease; never exposed directly
 lock = threading.Lock()
 
 
@@ -76,6 +79,24 @@ class JobError(Exception):
     """An expected processing error with a safe message for the user."""
 
 
+class RetryableJobError(JobError):
+    """An explicitly identified temporary processor or operating-system failure."""
+
+
+@dataclass(frozen=True)
+class RetrySource:
+    source: Path
+    output: Path
+    args: tuple
+    size: int
+    expires: float
+
+
+RETRY_TTL_SECONDS = 600
+MAX_RETRY_JOBS = 8
+MAX_RETRY_BYTES = 500 * 1024 * 1024
+TEMPORARY_ERRNOS = {errno.EAGAIN, errno.EBUSY, errno.EINTR, errno.ETIMEDOUT}
+RETRY_ERROR = "The video processor was temporarily unavailable."
 CANCELLED = -999
 upload_attempts = defaultdict(deque)
 OWNER_KEY_MIN_LENGTH = 48
@@ -135,18 +156,22 @@ def owned_job(job_id, owner_key):
 
 
 def upload_rate_allowed(ip):
-    now = time.time()
     with lock:
-        history = upload_attempts[ip]
-        while history and now - history[0] > UPLOAD_RATE_WINDOW_SECONDS:
-            history.popleft()
-        for stale_ip in [ip_key for ip_key, events in upload_attempts.items() if not events or now - events[-1] > UPLOAD_RATE_WINDOW_SECONDS]:
-            if stale_ip != ip:
-                upload_attempts.pop(stale_ip, None)
-        if len(history) >= UPLOAD_RATE_LIMIT:
-            return False
-        history.append(now)
-        return True
+        return rate_allowed_locked(ip, time.time())
+
+
+def rate_allowed_locked(ip, now):
+    """Uploads and manual retries both consume the same admission allowance."""
+    history = upload_attempts[ip]
+    while history and now - history[0] > UPLOAD_RATE_WINDOW_SECONDS:
+        history.popleft()
+    for stale_ip in [ip_key for ip_key, events in upload_attempts.items() if not events or now - events[-1] > UPLOAD_RATE_WINDOW_SECONDS]:
+        if stale_ip != ip:
+            upload_attempts.pop(stale_ip, None)
+    if len(history) >= UPLOAD_RATE_LIMIT:
+        return False
+    history.append(now)
+    return True
 
 
 @app.before_request
@@ -301,18 +326,58 @@ def is_cancelled(job_id):
         return not job or job.get("status") != "Processing"
 
 
+def release_source_reference_locked(source):
+    remaining = source_refcounts.get(source.name, 0)
+    if remaining > 1:
+        source_refcounts[source.name] = remaining - 1
+        return
+    source_refcounts.pop(source.name, None)
+    source.unlink(missing_ok=True)
+
+
 def release_source_reference(source):
-    """Release one worker's ownership; only the last worker removes the shared upload."""
-    should_delete = False
+    """Release one reservation; delete only after the final worker or lease."""
     with lock:
-        remaining = source_refcounts.get(source.name, 0)
-        if remaining <= 1:
-            source_refcounts.pop(source.name, None)
-            should_delete = True
-        else:
-            source_refcounts[source.name] = remaining - 1
-    if should_delete:
-        source.unlink(missing_ok=True)
+        release_source_reference_locked(source)
+
+
+def drop_retry_source_locked(job_id):
+    retry = retry_sources.pop(job_id, None)
+    if retry:
+        release_source_reference_locked(retry.source)
+
+
+def expire_retry_sources_locked(now):
+    for job_id, retry in list(retry_sources.items()):
+        if retry.expires <= now:
+            drop_retry_source_locked(job_id)
+
+
+def retain_retry_source_locked(job_id, source, output, args):
+    """Keep the already-on-disk source, without copying it or scheduling work."""
+    now = time.time()
+    expire_retry_sources_locked(now)
+    if len(retry_sources) >= MAX_RETRY_JOBS:
+        return
+    try:
+        size = source.stat().st_size
+    except OSError:
+        return
+    retained = {retry.source.name: retry.size for retry in retry_sources.values()}
+    retained[source.name] = size
+    if sum(retained.values()) > MAX_RETRY_BYTES:
+        return
+    retry_sources[job_id] = RetrySource(source, output, args, size, now + RETRY_TTL_SECONDS)
+    source_refcounts[source.name] = source_refcounts.get(source.name, 0) + 1
+
+
+def job_snapshot_locked(job):
+    snapshot = dict(job)
+    snapshot.pop("owner_hash", None)
+    retry = retry_sources.get(job["id"])
+    if retry:
+        snapshot["retry_until"] = retry.expires
+    return snapshot
 
 
 def validate_output(output, source_info):
@@ -499,6 +564,8 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 encoder_name, job_id, code, " | ".join(notes)
             )
             if index == len(encoder_attempts) - 1:
+                if any(line.endswith("Resource temporarily unavailable") for line in notes):
+                    raise RetryableJobError(RETRY_ERROR)
                 raise JobError("FFmpeg could not convert this video. Please try a different file or output quality.")
             with lock:
                 jobs[job_id]["progress"] = 0
@@ -514,12 +581,16 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             if is_cancelled(job_id):
                 raise JobCancelled()
             output.unlink(missing_ok=True)
-            code, _ = run_ffmpeg(
+            code, notes = run_ffmpeg(
                 command_prefix + target_encoder_args(retry_rate, encode_preset) + memory_args + command_suffix,
                 job_id, total,
             )
             if code == CANCELLED or is_cancelled(job_id):
                 raise JobCancelled()
+            if code != 0 and "FFmpeg exceeded its processing time limit." not in notes and any(
+                line.endswith("Resource temporarily unavailable") for line in notes
+            ):
+                raise RetryableJobError(RETRY_ERROR)
             if code != 0 or not output.is_file() or output.stat().st_size > target_cap:
                 raise JobError("Could not fit this video under the target. Choose a larger size.")
 
@@ -551,6 +622,18 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         with lock:
             if job_id in jobs and jobs[job_id].get("status") == "Processing":
                 jobs[job_id].update(status="Failed", error=str(error))
+        return isinstance(error, RetryableJobError)
+    except OSError as error:
+        output.unlink(missing_ok=True)
+        app.logger.warning("Video processing OS error for job %s: %s", job_id, error, exc_info=True)
+        temporary = error.errno in TEMPORARY_ERRNOS
+        with lock:
+            if job_id in jobs and jobs[job_id].get("status") == "Processing":
+                jobs[job_id].update(
+                    status="Failed",
+                    error=RETRY_ERROR if temporary else "Conversion failed. Please try a different file.",
+                )
+        return temporary
     except Exception:
         app.logger.exception("Video processing failed for job %s", job_id)
         output.unlink(missing_ok=True)
@@ -559,24 +642,31 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 jobs[job_id].update(status="Failed", error="Conversion failed. Please try a different file.")
 
 
-def run_job(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0):
+def run_job(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0,
+            *, allow_retry=True):
+    temporary_failure = False
     try:
         # Waits for a free slot (the job shows as "Queued" meanwhile), then converts.
         with slots:
             with lock:
                 job = jobs.get(job_id)
-                if not job or job.get("status") == "Cancelled":
+                if not job or job.get("status") != "Queued":
                     return
                 job["status"] = "Processing"
-            convert(job_id, source, output, preset, enhance, operation, compression, target_size_mb)
+            temporary_failure = convert(job_id, source, output, preset, enhance, operation, compression, target_size_mb)
     finally:
+        # Publish an optional Retry only after this attempt's output is gone, so it
+        # cannot race an earlier attempt's cleanup or start a second worker.
         with lock:
             current = jobs.get(job_id)
-            finished = current and current.get("status") == "Done"
-        if not finished:
-            output.unlink(missing_ok=True)
-        # A deleted queued job still reaches this finally block and releases its reservation.
-        release_source_reference(source)
+            try:
+                if not current or current.get("status") != "Done":
+                    output.unlink(missing_ok=True)
+                if allow_retry and temporary_failure and current and current.get("status") == "Failed":
+                    retain_retry_source_locked(job_id, source, output,
+                                               (preset, enhance, operation, compression, target_size_mb))
+            finally:
+                release_source_reference_locked(source)
 
 
 def purge_old_files():
@@ -589,6 +679,7 @@ def purge_old_files():
         for job_id in [i for i in jobs if i not in active and created.get(i, 0) < cutoff]:
             jobs.pop(job_id, None)
             created.pop(job_id, None)
+            drop_retry_source_locked(job_id)
     for folder in (UPLOADS, CONVERTED):
         for path in folder.iterdir():
             try:
@@ -596,22 +687,28 @@ def purge_old_files():
                     path.name.startswith(f"{group_id}_") for group_id in active_groups
                 )
                 if path.is_file() and not busy and path.stat().st_mtime < cutoff:
-                    path.unlink(missing_ok=True)
+                    with lock:
+                        if path.name not in source_refcounts:
+                            path.unlink(missing_ok=True)
             except OSError:
                 pass
 
 
 def cleanup_loop():
+    next_file_cleanup = time.monotonic() + 600
     while True:
-        time.sleep(600)
+        time.sleep(60)
         try:
-            purge_old_files()
+            with lock:
+                expire_retry_sources_locked(time.time())
+            if CLEANUP_AFTER_HOURS and time.monotonic() >= next_file_cleanup:
+                purge_old_files()
+                next_file_cleanup = time.monotonic() + 600
         except Exception:
             app.logger.exception("Cleanup failed")
 
 
-if CLEANUP_AFTER_HOURS:
-    threading.Thread(target=cleanup_loop, daemon=True).start()
+threading.Thread(target=cleanup_loop, daemon=True).start()
 
 
 if SERVE_FRONTEND:
@@ -761,9 +858,7 @@ def upload():
                 "error": "", "output": "", "owner_hash": owner_key_hash(owner_key)
             }
             created[job_id] = time.time()
-            snapshot = dict(jobs[job_id])
-            snapshot.pop("owner_hash", None)
-            job_snapshots.append(snapshot)
+            job_snapshots.append(job_snapshot_locked(jobs[job_id]))
             jobs_to_submit.append((job_id, source, output, selected_preset))
         source_refcounts[original_source.name] = len(jobs_to_submit)
 
@@ -792,10 +887,44 @@ def get_jobs():
         return jsonify(error="A valid browser session key is required."), 401
     key_hash = owner_key_hash(owner_key)
     with lock:
-        owned = [dict(job) for job in jobs.values() if hmac.compare_digest(job.get("owner_hash", ""), key_hash)]
-    for job in owned:
-        job.pop("owner_hash", None)
+        expire_retry_sources_locked(time.time())
+        owned = [job_snapshot_locked(job) for job in jobs.values() if hmac.compare_digest(job.get("owner_hash", ""), key_hash)]
     return jsonify(owned)
+
+
+@app.post("/api/jobs/<job_id>/retry")
+def retry_job(job_id):
+    owner_key = request.headers.get("X-Owner-Key", "")
+    with lock:
+        job = jobs.get(job_id)
+        if not job or len(owner_key) < OWNER_KEY_MIN_LENGTH or not hmac.compare_digest(job.get("owner_hash", ""), owner_key_hash(owner_key)):
+            return jsonify(error="This video was not found or you do not have permission to retry it."), 404
+        now = time.time()
+        expire_retry_sources_locked(now)
+        retry = retry_sources.get(job_id)
+        if job["status"] != "Failed" or not retry:
+            return jsonify(error="Retry is no longer available for this job. If needed, upload the original again."), 409
+        if not retry.source.is_file():
+            drop_retry_source_locked(job_id)
+            return jsonify(error="The original upload is no longer available. Upload it again to retry."), 409
+        if sum(job["status"] in ("Queued", "Processing") for job in jobs.values()) >= MAX_ACTIVE_JOBS:
+            return jsonify(error="The conversion queue is full. Wait for a job to finish and retry again."), 429
+        if not rate_allowed_locked(request.remote_addr or "unknown", now):
+            return jsonify(error="Too many requests from this connection. Please wait before retrying."), 429
+
+        # The worker waits on this same lock, so it cannot start before the
+        # existing lease is handed over and the job marked Queued.
+        try:
+            JOB_EXECUTOR.submit(run_job, job_id, retry.source, retry.output, *retry.args, allow_retry=False)
+        except RuntimeError:
+            return jsonify(error="The video processor is restarting. Try again shortly."), 503
+        retry_sources.pop(job_id)
+        job.update(status="Queued", progress=0, error="", output="", enhancement_applied=False)
+        for field in ("encoder", "encoder_fallback", "notice", "output_size", "size_change_percent"):
+            job.pop(field, None)
+        created[job_id] = now
+        snapshot = job_snapshot_locked(job)
+    return jsonify(snapshot), 202
 
 
 @app.post("/api/jobs/<job_id>/cancel")
@@ -831,6 +960,7 @@ def delete_job(job_id):
         # A queued worker checks this record after acquiring its semaphore slot.
         jobs.pop(job_id, None)
         created.pop(job_id, None)
+        drop_retry_source_locked(job_id)
         output_name = job.get("output", "")
 
     # The worker owns the source reference until it exits, even if this record is deleted.
