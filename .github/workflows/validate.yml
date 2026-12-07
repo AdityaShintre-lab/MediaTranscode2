@@ -1,0 +1,34 @@
+name: Draft code checks
+
+concurrency:
+  group: validation-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches:
+      - main
+      - feature/production-upgrades
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install FFmpeg for integration tests
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install backend requirements
+        run: pip install -r requirements.txt
+      - name: Check Python syntax
+        run: python -m py_compile backend/app.py
+      - name: Run API smoke tests
+        run: python -m unittest discover -s tests -v
+      - name: Check JavaScript syntax
+        run: node --input-type=module --check < frontend/script.js

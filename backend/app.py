@@ -1,15 +1,19 @@
 import os
 import re
+import hashlib
+import hmac
 import time
 import uuid
 import shutil
 import mimetypes
 import threading
 import subprocess
-from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from collections import deque, defaultdict
 from pathlib import Path
 from flask import Flask, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
@@ -38,6 +42,8 @@ def env_number(name, default, cast=int):
 #                       jobs after that many hours, and delete each source upload once converted.
 SERVE_FRONTEND = os.environ.get("SERVE_FRONTEND", "1") != "0"
 MAX_CONCURRENT_JOBS = max(1, env_number("MAX_CONCURRENT_JOBS", 2))
+MAX_ACTIVE_JOBS = max(MAX_CONCURRENT_JOBS, env_number("MAX_ACTIVE_JOBS", 20))
+JOB_EXECUTOR = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_JOBS, thread_name_prefix="transcode")
 CLEANUP_AFTER_HOURS = env_number("CLEANUP_AFTER_HOURS", 0, float)
 
 # Windows can map these to the wrong type in its registry, which makes browsers
@@ -49,11 +55,32 @@ mimetypes.add_type("font/woff2", ".woff2")
 mimetypes.add_type("image/svg+xml", ".svg")
 
 app = Flask(__name__)
+if os.environ.get("TRUST_PROXY", "0") == "1":
+    # Render's proxy sets the forwarded headers; trust one hop only in hosted deployment.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
 
 jobs = {}
 created = {}  # job id -> time the job was created, used only for cleanup
+active_processes = {}
+source_refcounts = {}  # source filename -> number of submitted output workers still owning it
 lock = threading.Lock()
+
+
+class JobCancelled(Exception):
+    """Internal signal: the job was cancelled or removed before it could finish."""
+
+
+class JobError(Exception):
+    """An expected processing error with a safe message for the user."""
+
+
+CANCELLED = -999
+upload_attempts = defaultdict(deque)
+OWNER_KEY_MIN_LENGTH = 48
+UPLOAD_RATE_LIMIT = 4
+UPLOAD_RATE_WINDOW_SECONDS = 600
+MAX_VIDEO_DURATION_SECONDS = env_number("MAX_VIDEO_DURATION_SECONDS", 60 * 60)
 slots = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
 ALLOWED = {".mp4", ".mov", ".mkv"}
 PRESETS = {
@@ -92,6 +119,35 @@ def origin_allowed(origin):
     return ALLOW_ANY_ORIGIN or any(p.fullmatch(origin) for p in ALLOWED_ORIGINS)
 
 
+def owner_key_hash(owner_key):
+    return hashlib.sha256(owner_key.encode("utf-8")).hexdigest()
+
+
+def owned_job(job_id, owner_key):
+    if not owner_key or len(owner_key) < OWNER_KEY_MIN_LENGTH:
+        return None
+    with lock:
+        job = jobs.get(job_id)
+        if job and hmac.compare_digest(job.get("owner_hash", ""), owner_key_hash(owner_key)):
+            return dict(job)
+    return None
+
+
+def upload_rate_allowed(ip):
+    now = time.time()
+    with lock:
+        history = upload_attempts[ip]
+        while history and now - history[0] > UPLOAD_RATE_WINDOW_SECONDS:
+            history.popleft()
+        for stale_ip in [ip_key for ip_key, events in upload_attempts.items() if not events or now - events[-1] > UPLOAD_RATE_WINDOW_SECONDS]:
+            if stale_ip != ip:
+                upload_attempts.pop(stale_ip, None)
+        if len(history) >= UPLOAD_RATE_LIMIT:
+            return False
+        history.append(now)
+        return True
+
+
 @app.before_request
 def handle_cors_preflight():
     # Handle browser preflight before any route-level or future auth checks.
@@ -127,22 +183,51 @@ def add_cors_headers(response):
     return response
 
 
+def input_demuxer(path):
+    """Force an expected container format; never let FFmpeg auto-select playlist demuxers."""
+    extension = Path(path).suffix.lower()
+    if extension in (".mp4", ".mov"):
+        return "mov"
+    if extension == ".mkv":
+        return "matroska"
+    raise JobError("Only MP4, MOV and MKV files are supported.")
+
+
 def video_info(path):
     command = [
-        "ffprobe", "-v", "error", "-show_entries",
-        "format=duration:stream=width,height", "-of", "json", str(path)
+        "ffprobe", "-v", "error", "-protocol_whitelist", "file",
+        "-f", input_demuxer(path), "-show_entries",
+        "format=duration:stream=codec_type,width,height,color_transfer:stream_side_data=rotation:stream_tags=rotate", "-of", "json", str(path)
     ]
-    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=30)
     import json
     data = json.loads(result.stdout)
-    video = next((s for s in data.get("streams", []) if s.get("width")), {})
+    video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video" and s.get("width")), {})
     duration = float(data.get("format", {}).get("duration", 0))
     width = int(video.get("width") or 0)
     height = int(video.get("height") or 0)
+    rotation = 0
+    for side_data in video.get("side_data_list", []):
+        if "rotation" in side_data:
+            rotation = int(round(float(side_data["rotation"]))) % 360
+            break
+    if not rotation:
+        try:
+            rotation = int(round(float(video.get("tags", {}).get("rotate", 0)))) % 360
+        except (TypeError, ValueError):
+            rotation = 0
+    if rotation in (90, 270):
+        width, height = height, width
+    if not video or duration <= 0 or width < 2 or height < 2:
+        raise JobError("The uploaded file does not appear to contain a valid video stream.")
+    color_transfer = str(video.get("color_transfer", "")).lower()
+    is_hdr = color_transfer in ("smpte2084", "arib-std-b67")
     return {
         "duration": round(duration, 1),
         "width": width,
         "height": height,
+        "rotation": rotation,
+        "is_hdr": is_hdr,
         "resolution": f'{width or "?"} × {height or "?"}'
     }
 
@@ -170,42 +255,131 @@ def enhanced_output_size(width, height, preset):
     return out_width, out_height, factor
 
 
+def is_cancelled(job_id):
+    with lock:
+        job = jobs.get(job_id)
+        return not job or job.get("status") != "Processing"
+
+
+def release_source_reference(source):
+    """Release one worker's ownership; only the last worker removes the shared upload."""
+    should_delete = False
+    with lock:
+        remaining = source_refcounts.get(source.name, 0)
+        if remaining <= 1:
+            source_refcounts.pop(source.name, None)
+            should_delete = True
+        else:
+            source_refcounts[source.name] = remaining - 1
+    if should_delete:
+        source.unlink(missing_ok=True)
+
+
+def validate_output(output, source_info):
+    """Reject empty, unreadable, or obviously incomplete MP4 output files."""
+    try:
+        if not output.is_file() or output.stat().st_size == 0:
+            return "empty or missing"
+        result = video_info(output)
+    except Exception:
+        return "ffprobe failed"
+    if result["width"] < 2 or result["height"] < 2 or result["width"] % 2 or result["height"] % 2:
+        return "bad dimensions"
+    allowed_difference = max(2, 0.05 * source_info["duration"])
+    if abs(result["duration"] - source_info["duration"]) > allowed_difference:
+        return "duration mismatch"
+    return None
+
+
 def run_ffmpeg(command, job_id, total_duration):
     """Run FFmpeg while forwarding progress into the in-memory job record."""
-    process = subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", bufsize=1
-    )
     notes = deque(maxlen=8)
-    for line in process.stdout:
-        if line.startswith("out_time_ms="):
-            try:
-                current = int(line.split("=", 1)[1])
-                progress = min(99, int(current / max(total_duration, 1) * 100))
-                with lock:
-                    jobs[job_id]["progress"] = max(jobs[job_id]["progress"], progress)
-            except ValueError:
-                pass
-        elif line.strip() and not re.match(r"^[a-z_0-9]+=", line):
-            notes.append(line.strip())
-    return process.wait(), notes
-
-
-def convert(job_id, source, output, preset, enhance=False):
+    # Starting and registering the process under the same lock closes the gap where
+    # cancellation could happen after the check but before active_processes is updated.
     with lock:
-        jobs[job_id]["status"] = "Processing"
+        job = jobs.get(job_id)
+        if not job or job.get("status") != "Processing":
+            return CANCELLED, notes
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", bufsize=1
+        )
+        active_processes[job_id] = process
+    timeout_seconds = max(180, total_duration / 1_000_000 * 2 + 120)
+    timed_out = threading.Event()
+    def kill_if_timed_out():
+        if process.poll() is None:
+            timed_out.set()
+            process.kill()
+    timer = threading.Timer(timeout_seconds, kill_if_timed_out)
+    timer.daemon = True
+    timer.start()
     try:
+        for line in process.stdout:
+            if line.startswith("out_time_ms="):
+                try:
+                    current = int(line.split("=", 1)[1])
+                    progress = min(99, int(current / max(total_duration, 1) * 100))
+                    with lock:
+                        if job_id in jobs:
+                            jobs[job_id]["progress"] = max(jobs[job_id]["progress"], progress)
+                except ValueError:
+                    pass
+            elif line.strip() and not re.match(r"^[a-z_0-9]+=", line):
+                notes.append(line.strip())
+        code = process.wait()
+    finally:
+        timer.cancel()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if process.stdout:
+            process.stdout.close()
+        with lock:
+            active_processes.pop(job_id, None)
+    if timed_out.is_set():
+        notes.append("FFmpeg exceeded its processing time limit.")
+    return code, notes
+
+
+def convert(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0):
+    source, output = Path(source), Path(output)
+    try:
+        if is_cancelled(job_id):
+            raise JobCancelled()
+        source_size_bytes = source.stat().st_size
         info = video_info(source)
-        video_filters = PRESETS[preset][1]
+        if is_cancelled(job_id):
+            raise JobCancelled()
+        video_filters = PRESETS[preset][1] if operation == "convert" else None
         enhancement_applied = False
-        if enhance and info["width"] and info["height"]:
+        compression_settings = {"light": ("24", "veryfast"), "balanced": ("28", "veryfast"), "strong": ("32", "veryfast")}
+        target_video_bitrate = None
+        if operation == "compress":
+            if compression in compression_settings:
+                crf, encode_preset = compression_settings[compression]
+            elif compression == "target":
+                if not target_size_mb or target_size_mb <= 0:
+                    raise JobError("Enter a target file size greater than zero.")
+                if info["duration"] <= 0:
+                    raise JobError("Could not read video duration to calculate target-size compression.")
+                total_bitrate = int(target_size_mb * 1024 * 1024 * 8 / info["duration"])
+                if total_bitrate < 230_000:
+                    raise JobError("The target size is too small for this video duration. Choose a larger target size.")
+                target_video_bitrate = total_bitrate - 128_000
+                crf, encode_preset = None, "veryfast"
+            else:
+                raise JobError("Choose a valid compression mode.")
+        else:
+            crf, encode_preset = "18", "veryfast"
+        if operation == "convert" and enhance and info["width"] and info["height"]:
             target_width, target_height, scale_factor = enhanced_output_size(
                 info["width"], info["height"], preset
             )
             if scale_factor > 1.0001:
                 required_filters = ("scale", "hqdn3d", "unsharp", "eq")
                 if not ffmpeg_has_filters(*required_filters):
-                    raise RuntimeError(
+                    raise JobError(
                         "Enhanced upscaling is unavailable because this FFmpeg build "
                         "is missing one or more required filters (scale, hqdn3d, "
                         "unsharp, eq). Turn off enhancement and try again."
@@ -220,13 +394,22 @@ def convert(job_id, source, output, preset, enhance=False):
                 enhancement_applied = True
 
         with lock:
+            if job_id not in jobs or jobs[job_id].get("status") != "Processing":
+                raise JobCancelled()
             jobs[job_id]["enhancement_applied"] = enhancement_applied
+            if info.get("is_hdr"):
+                jobs[job_id]["notice"] = "HDR source detected. HDR tone mapping is not applied; colours may look different in the MP4 output."
 
         command_prefix = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(source), "-vf", video_filters,
-            "-c:a", "aac", "-b:a", "192k"
+            "-protocol_whitelist", "file", "-f", input_demuxer(source), "-i", str(source)
         ]
+        if operation == "compress":
+            video_filters = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        if video_filters:
+            command_prefix += ["-vf", video_filters]
+        command_prefix += ["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
+        command_prefix += ["-c:a", "aac", "-b:a", "128k" if operation == "compress" else "192k"]
         command_suffix = [
             "-movflags", "+faststart",
             "-progress", "pipe:1", "-nostats", str(output)
@@ -236,60 +419,96 @@ def convert(job_id, source, output, preset, enhance=False):
         # Native Windows builds may have Intel Quick Sync. Try it first, but always
         # retry with the portable CPU encoder if the driver/device is unavailable.
         encoder_attempts = []
-        if os.name == "nt":
-            encoder_attempts.append(("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "20"]))
-        encoder_attempts.append(("libx264", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]))
+        if operation == "compress":
+            if target_video_bitrate:
+                encoder_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", encode_preset, "-b:v", str(target_video_bitrate), "-maxrate", str(int(target_video_bitrate * 1.25)), "-bufsize", str(int(target_video_bitrate * 2))]
+            else:
+                encoder_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", encode_preset, "-crf", crf]
+            encoder_attempts.append(("libx264", encoder_args))
+        else:
+            if os.name == "nt":
+                encoder_attempts.append(("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "20"]))
+            encoder_attempts.append(("libx264", ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18"]))
 
         last_notes = deque(maxlen=8)
         for index, (encoder_name, encoder_args) in enumerate(encoder_attempts):
+            if is_cancelled(job_id):
+                raise JobCancelled()
             output.unlink(missing_ok=True)
             command = command_prefix + encoder_args + command_suffix
             # Keep progress arguments after the encoder options and before the output path.
             code, notes = run_ffmpeg(command, job_id, total)
             last_notes = notes
+            if is_cancelled(job_id) or code == CANCELLED:
+                raise JobCancelled()
             if code == 0:
                 with lock:
                     jobs[job_id]["encoder"] = encoder_name
                 break
+            if "FFmpeg exceeded its processing time limit." in notes:
+                raise JobError("Video processing took too long and was stopped. Try a shorter video or lower output quality.")
             app.logger.warning(
                 "FFmpeg %s attempt failed for job %s (exit %s): %s",
                 encoder_name, job_id, code, " | ".join(notes)
             )
             if index == len(encoder_attempts) - 1:
-                raise RuntimeError(
-                    "FFmpeg could not convert this video. " + (" ".join(last_notes)[:500])
-                )
+                raise JobError("FFmpeg could not convert this video. Please try a different file or output quality.")
             with lock:
                 jobs[job_id]["progress"] = 0
                 jobs[job_id]["encoder_fallback"] = True
 
+        validation_error = validate_output(output, info)
+        if validation_error:
+            app.logger.warning("Output validation failed for job %s: %s", job_id, validation_error)
+            raise JobError("The converted file was incomplete. Please try again.")
+        output_size_bytes = output.stat().st_size
+        output_size_mb = round(output_size_bytes / (1024 * 1024), 2)
         with lock:
-            jobs[job_id].update(status="Done", progress=100, output=output.name)
+            job = jobs.get(job_id)
+            if not job or job.get("status") != "Processing":
+                raise JobCancelled()
+            size_change_percent = round((1 - output_size_bytes / source_size_bytes) * 100, 1)
+            job.update(status="Done", progress=100, output=output.name,
+                       output_size=output_size_mb, size_change_percent=size_change_percent)
+    except JobCancelled:
+        output.unlink(missing_ok=True)
+        return
     except FileNotFoundError:
+        output.unlink(missing_ok=True)
         with lock:
-            jobs[job_id].update(status="Failed", error="FFmpeg/FFprobe not found. Install FFmpeg and add it to PATH.")
-    except Exception as error:
+            if job_id in jobs and jobs[job_id].get("status") == "Processing":
+                jobs[job_id].update(status="Failed", error="FFmpeg/FFprobe not found. Install FFmpeg and add it to PATH.")
+    except JobError as error:
+        output.unlink(missing_ok=True)
         with lock:
-            jobs[job_id].update(status="Failed", error=str(error))
+            if job_id in jobs and jobs[job_id].get("status") == "Processing":
+                jobs[job_id].update(status="Failed", error=str(error))
+    except Exception:
+        app.logger.exception("Video processing failed for job %s", job_id)
+        output.unlink(missing_ok=True)
+        with lock:
+            if job_id in jobs and jobs[job_id].get("status") == "Processing":
+                jobs[job_id].update(status="Failed", error="Conversion failed. Please try a different file.")
 
 
-def run_job(job_id, source, output, preset, enhance=False):
-    # Waits for a free slot (the job shows as "Queued" meanwhile), then converts.
-    with slots:
-        with lock:
-            # A queued job may have been deleted while waiting for a worker slot.
-            if job_id not in jobs:
-                return
-            jobs[job_id]["status"] = "Processing"
-        try:
-            convert(job_id, source, output, preset, enhance)
-        finally:
+def run_job(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0):
+    try:
+        # Waits for a free slot (the job shows as "Queued" meanwhile), then converts.
+        with slots:
             with lock:
-                finished = jobs[job_id]["status"] == "Done"
-            if not finished:
-                output.unlink(missing_ok=True)  # drop a partial file from a failed conversion
-            if CLEANUP_AFTER_HOURS:
-                source.unlink(missing_ok=True)  # the upload is no longer needed
+                job = jobs.get(job_id)
+                if not job or job.get("status") == "Cancelled":
+                    return
+                job["status"] = "Processing"
+            convert(job_id, source, output, preset, enhance, operation, compression, target_size_mb)
+    finally:
+        with lock:
+            current = jobs.get(job_id)
+            finished = current and current.get("status") == "Done"
+        if not finished:
+            output.unlink(missing_ok=True)
+        # A deleted queued job still reaches this finally block and releases its reservation.
+        release_source_reference(source)
 
 
 def purge_old_files():
@@ -297,13 +516,17 @@ def purge_old_files():
     cutoff = time.time() - CLEANUP_AFTER_HOURS * 3600
     with lock:
         active = {i for i, j in jobs.items() if j["status"] in ("Queued", "Processing")}
+        active_groups = {jobs[i].get("group_id", i) for i in active}
+        active_sources = set(source_refcounts)
         for job_id in [i for i in jobs if i not in active and created.get(i, 0) < cutoff]:
             jobs.pop(job_id, None)
             created.pop(job_id, None)
     for folder in (UPLOADS, CONVERTED):
         for path in folder.iterdir():
             try:
-                busy = any(path.name.startswith(f"{i}_") for i in active)
+                busy = path.name in active_sources or any(path.name.startswith(f"{i}_") for i in active) or any(
+                    path.name.startswith(f"{group_id}_") for group_id in active_groups
+                )
                 if path.is_file() and not busy and path.stat().st_mtime < cutoff:
                     path.unlink(missing_ok=True)
             except OSError:
@@ -332,6 +555,14 @@ if SERVE_FRONTEND:
     @app.get("/assets/<path:name>")
     def assets(name):
         return send_from_directory(FRONTEND, name)
+
+
+    @app.get("/privacy.html")
+    @app.get("/terms.html")
+    @app.get("/robots.txt")
+    @app.get("/sitemap.xml")
+    def public_file():
+        return send_from_directory(FRONTEND, request.path[1:])
 else:
     @app.get("/")
     def home():
@@ -350,56 +581,160 @@ def health():
 def upload():
     video = request.files.get("video")
     preset = request.form.get("preset", "720p")
+    selected_presets = [p for p in request.form.get("presets", "").split(",") if p]
+    if not selected_presets:
+        selected_presets = [preset]
     enhance = request.form.get("enhance", "false").lower() in ("1", "true", "yes", "on")
+    operation = request.form.get("operation", "convert")
+    compression = request.form.get("compression", "balanced")
+    try:
+        target_size_mb = float(request.form.get("target_size_mb", "0") or 0)
+    except ValueError:
+        return jsonify(error="Target size must be a valid number of megabytes."), 400
+    owner_key = request.form.get("owner_key", "")
+    if len(owner_key) < OWNER_KEY_MIN_LENGTH:
+        return jsonify(error="Your browser session key is missing. Refresh the page and try again."), 400
+    if not upload_rate_allowed(request.remote_addr or "unknown"):
+        return jsonify(error="Too many uploads from this connection. Please wait 10 minutes before trying again."), 429
+    with lock:
+        active_count = sum(1 for job in jobs.values() if job["status"] in ("Queued", "Processing"))
+    if active_count >= MAX_ACTIVE_JOBS:
+        return jsonify(error="The conversion queue is full right now. Please wait for a job to finish and try again."), 429
     if not video or not video.filename:
         return jsonify(error="Choose a video first."), 400
-    if preset not in PRESETS:
-        return jsonify(error="Choose a valid preset."), 400
+    if preset not in PRESETS or any(p not in PRESETS for p in selected_presets):
+        return jsonify(error="Choose valid output quality presets."), 400
+    if len(set(selected_presets)) != len(selected_presets):
+        return jsonify(error="Duplicate output quality selections are not allowed."), 400
+    if operation == "compress":
+        selected_presets = [preset]
+    if operation not in ("convert", "compress"):
+        return jsonify(error="Choose a valid operation."), 400
+    if operation == "compress" and compression not in ("light", "balanced", "strong", "target"):
+        return jsonify(error="Choose a valid compression profile."), 400
+    if operation == "compress" and compression == "target" and not (1 <= target_size_mb <= 500):
+        return jsonify(error="Target size must be between 1 MB and 500 MB."), 400
     extension = Path(video.filename).suffix.lower()
     if extension not in ALLOWED:
         return jsonify(error="Only MP4, MOV and MKV files are supported."), 400
 
-    job_id = uuid.uuid4().hex[:10]
+    upload_id = uuid.uuid4().hex[:10]
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(video.filename).name)
-    source = UPLOADS / f"{job_id}_{safe_name}"
-    output = CONVERTED / f"{job_id}_{Path(safe_name).stem}_{preset}.mp4"
+    original_source = UPLOADS / f"{upload_id}_{safe_name}"
     try:
-        video.save(source)
+        video.save(original_source)
     except OSError:
-        source.unlink(missing_ok=True)
+        original_source.unlink(missing_ok=True)
         return jsonify(error="The server could not store this upload (it may be out of disk space). Please try again later."), 507
 
     try:
-        details = video_info(source)
+        details = video_info(original_source)
     except FileNotFoundError:
-        source.unlink(missing_ok=True)
+        original_source.unlink(missing_ok=True)
         return jsonify(error="FFprobe not found. Install FFmpeg and add it to PATH."), 500
+    except subprocess.TimeoutExpired:
+        original_source.unlink(missing_ok=True)
+        return jsonify(error="Video analysis timed out. Try a shorter or simpler video."), 400
     except Exception:
-        details = {"duration": 0, "resolution": "Unknown"}
+        app.logger.exception("Uploaded video failed FFprobe validation")
+        original_source.unlink(missing_ok=True)
+        return jsonify(error="The file could not be recognized as a valid video."), 400
 
+    if details["duration"] > MAX_VIDEO_DURATION_SECONDS:
+        original_source.unlink(missing_ok=True)
+        return jsonify(error=f"Videos longer than {MAX_VIDEO_DURATION_SECONDS // 3600} hours are not currently supported."), 400
+
+    if operation == "compress" and compression == "target" and details.get("duration", 0) > 0:
+        estimated_total_bitrate = int(target_size_mb * 1024 * 1024 * 8 / details["duration"])
+        if estimated_total_bitrate < 230_000:
+            original_source.unlink(missing_ok=True)
+            return jsonify(error="That target size is too small for this video's duration. Choose a larger target size."), 400
+
+    job_snapshots = []
+    jobs_to_submit = []
+    presets_to_process = selected_presets if operation == "convert" else [preset]
+    source_size = round(original_source.stat().st_size / (1024 * 1024), 2)
+
+    # Reserve capacity and create every sibling job in one critical section. This prevents
+    # simultaneous uploads (or a multi-quality upload near the limit) from overfilling the queue.
     with lock:
-        jobs[job_id] = {
-            "id": job_id, "filename": safe_name, "size": round(source.stat().st_size / (1024 * 1024), 2),
-            "preset": preset, "status": "Queued", "progress": 0,
-            "duration": details["duration"], "resolution": details["resolution"],
-            "input_width": details.get("width", 0), "input_height": details.get("height", 0),
-            "enhance_requested": enhance, "enhancement_applied": False,
-            "error": "", "output": ""
-        }
-        created[job_id] = time.time()
-        snapshot = dict(jobs[job_id])
+        active_count = sum(1 for job in jobs.values() if job["status"] in ("Queued", "Processing"))
+        if active_count + len(presets_to_process) > MAX_ACTIVE_JOBS:
+            original_source.unlink(missing_ok=True)
+            return jsonify(error="The conversion queue does not have enough room for all selected outputs. Wait for jobs to finish or select fewer qualities."), 429
 
-    thread = threading.Thread(
-        target=run_job, args=(job_id, source, output, preset, enhance), daemon=True
-    )
-    thread.start()
-    return jsonify(snapshot), 201
+        for selected_preset in presets_to_process:
+            job_id = uuid.uuid4().hex[:10]
+            source = original_source
+            output_label = compression if operation == "compress" else selected_preset
+            output = CONVERTED / f"{job_id}_{Path(safe_name).stem}_{output_label}.mp4"
+            jobs[job_id] = {
+                "id": job_id, "group_id": upload_id, "source_file": source.name,
+                "filename": safe_name, "size": source_size,
+                "preset": selected_preset, "operation": operation, "compression": compression if operation == "compress" else "",
+                "target_size_mb": target_size_mb if compression == "target" else 0,
+                "status": "Queued", "progress": 0,
+                "duration": details["duration"], "resolution": details["resolution"],
+                "input_width": details.get("width", 0), "input_height": details.get("height", 0),
+                "source_hdr": details.get("is_hdr", False),
+                "enhance_requested": enhance, "enhancement_applied": False,
+                "error": "", "output": "", "owner_hash": owner_key_hash(owner_key)
+            }
+            created[job_id] = time.time()
+            snapshot = dict(jobs[job_id])
+            snapshot.pop("owner_hash", None)
+            job_snapshots.append(snapshot)
+            jobs_to_submit.append((job_id, source, output, selected_preset))
+        source_refcounts[original_source.name] = len(jobs_to_submit)
+
+    submitted = 0
+    try:
+        for job_id, source, output, selected_preset in jobs_to_submit:
+            JOB_EXECUTOR.submit(run_job, job_id, source, output, selected_preset, enhance, operation, compression, target_size_mb)
+            submitted += 1
+    except RuntimeError:
+        # Workers already accepted by the executor release their own references.
+        with lock:
+            for snapshot in job_snapshots:
+                jobs.pop(snapshot["id"], None)
+                created.pop(snapshot["id"], None)
+        for _ in range(len(jobs_to_submit) - submitted):
+            release_source_reference(original_source)
+        return jsonify(error="The processing service is restarting. Please try the upload again."), 503
+
+    return jsonify({**job_snapshots[0], "jobs": job_snapshots}), 201
 
 
 @app.get("/api/jobs")
 def get_jobs():
+    owner_key = request.headers.get("X-Owner-Key", "")
+    if len(owner_key) < OWNER_KEY_MIN_LENGTH:
+        return jsonify(error="A valid browser session key is required."), 401
+    key_hash = owner_key_hash(owner_key)
     with lock:
-        return jsonify(list(jobs.values()))
+        owned = [dict(job) for job in jobs.values() if hmac.compare_digest(job.get("owner_hash", ""), key_hash)]
+    for job in owned:
+        job.pop("owner_hash", None)
+    return jsonify(owned)
+
+
+@app.post("/api/jobs/<job_id>/cancel")
+def cancel_job(job_id):
+    owner_key = request.headers.get("X-Owner-Key", "")
+    with lock:
+        job = jobs.get(job_id)
+        if not job or len(owner_key) < OWNER_KEY_MIN_LENGTH or not hmac.compare_digest(job.get("owner_hash", ""), owner_key_hash(owner_key)):
+            return jsonify(error="This video was not found or you do not have permission to cancel it."), 404
+        if job["status"] not in ("Queued", "Processing"):
+            return jsonify(error="This job is no longer active."), 409
+        process = active_processes.get(job_id)
+        job["status"] = "Cancelled"
+        job["progress"] = 0
+    if process and process.poll() is None:
+        process.terminate()
+    for path in CONVERTED.glob(f"{job_id}_*"):
+        path.unlink(missing_ok=True)
+    return jsonify(message="Job cancelled.", id=job_id)
 
 
 @app.delete("/api/jobs/<job_id>")
@@ -407,8 +742,9 @@ def delete_job(job_id):
     """Delete a queued or finished job and its source/output files."""
     with lock:
         job = jobs.get(job_id)
-        if not job:
-            return jsonify(error="This video was not found. It may already have been deleted."), 404
+        owner_key = request.headers.get("X-Owner-Key", "")
+        if not job or len(owner_key) < OWNER_KEY_MIN_LENGTH or not hmac.compare_digest(job.get("owner_hash", ""), owner_key_hash(owner_key)):
+            return jsonify(error="This video was not found or you do not have permission to delete it."), 404
         if job["status"] == "Processing":
             return jsonify(error="This video is currently processing. Wait until it finishes before deleting it."), 409
 
@@ -417,10 +753,7 @@ def delete_job(job_id):
         created.pop(job_id, None)
         output_name = job.get("output", "")
 
-    # File names are generated with the job ID prefix; never accept paths from the client.
-    for path in UPLOADS.glob(f"{job_id}_*"):
-        if path.is_file():
-            path.unlink(missing_ok=True)
+    # The worker owns the source reference until it exits, even if this record is deleted.
     if output_name:
         (CONVERTED / Path(output_name).name).unlink(missing_ok=True)
     for path in CONVERTED.glob(f"{job_id}_*"):
@@ -432,8 +765,7 @@ def delete_job(job_id):
 
 @app.get("/api/download/<job_id>")
 def download(job_id):
-    with lock:
-        job = jobs.get(job_id)
+    job = owned_job(job_id, request.headers.get("X-Owner-Key", ""))
     if not job or job["status"] != "Done":
         return jsonify(error="This converted video is not ready."), 404
     path = CONVERTED / job["output"]

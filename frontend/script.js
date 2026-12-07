@@ -5,6 +5,19 @@ import { Sound } from './js/sound.js';
 const pages = ["library", "upload", "queue", "presets", "settings"];
 const jobs = new Map();
 const $ = (id) => document.getElementById(id);
+const OWNER_KEY_STORAGE = "mediatranscode-owner-key";
+function getOwnerKey() {
+  let key = sessionStorage.getItem(OWNER_KEY_STORAGE);
+  if (!key) {
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    key = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+    sessionStorage.setItem(OWNER_KEY_STORAGE, key);
+  }
+  return key;
+}
+const ownerKey = getOwnerKey();
+let activeUpload = null;
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
 const icon = (name, cls = "ico") => `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 
@@ -14,6 +27,30 @@ const apiUrl = (path) => `${API_BASE}${path}`;
 
 // Every API call goes through here. It always returns parsed JSON or throws an Error with a
 // readable message, so an HTML error page can never reach JSON.parse again.
+async function uploadJson(path, form, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", apiUrl(path));
+    xhr.upload.addEventListener("progress", event => {
+      if (event.lengthComputable) onProgress(event.loaded, event.total);
+    });
+    xhr.addEventListener("load", () => {
+      let data;
+      try { data = JSON.parse(xhr.responseText); }
+      catch { reject(new Error("The server returned an unreadable response. Please try again.")); return; }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(new Error(data.error || `Upload failed (HTTP ${xhr.status}).`));
+        return;
+      }
+      resolve(data);
+    });
+    xhr.addEventListener("error", () => reject(new Error("Upload failed because the connection was interrupted.")));
+    xhr.addEventListener("abort", () => reject(new Error("Upload cancelled.")));
+    xhr.send(form);
+    activeUpload = xhr;
+  });
+}
+
 async function apiJson(path, options) {
   let response;
   try {
@@ -84,23 +121,64 @@ function renderJobs() {
       <div class="video-meta">${readableSize(job.size)} · ${esc(job.resolution || "Video")}</div>
       <div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div>
       <span class="status ${esc(job.status)}">${esc(job.status)}</span>
-      <span class="video-meta"> · ${esc(job.preset)}</span>
-      ${job.status === "Done" ? `<p><a class="job-link" href="${esc(apiUrl("/api/download/" + job.id))}">Download MP4</a></p>` : ""}
-      ${job.status === "Processing" ? "" : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete video</button>`}
+      <span class="video-meta"> · ${esc(job.operation === "compress" ? "Compression · " + (job.compression || "Balanced") : job.preset)}</span>
+      ${job.status === "Done" ? `<p><a class="job-link" href="#" data-download-job="${esc(job.id)}">Download MP4</a></p><p class="video-meta">Output: ${readableSize(job.output_size || 0)} · ${job.size_change_percent >= 0 ? (job.size_change_percent + "% smaller") : (Math.abs(job.size_change_percent) + "% larger")}</p>` : ""}
+      ${job.status === "Processing" || job.status === "Queued" ? `<button class="delete-video" type="button" data-cancel-job="${esc(job.id)}">Cancel</button>` : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete video</button>`}
       ${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}
+      ${job.notice ? `<p class="job-notice">${esc(job.notice)}</p>` : ""}
     </article>`).join("") : list.length
     ? `<div class="empty-state">${icon("library", "empty-icon")}<h3>No clips found</h3><p>Try another search or upload a new video.</p><button class="primary" data-go="upload">Upload a clip</button></div>`
     : `<div class="empty-state">${icon("library", "empty-icon")}<h3>Your library is waiting</h3><p>Upload a video to start your first conversion.</p><button class="primary" data-go="upload">Upload a clip</button></div>`;
 
   $("queue-list").innerHTML = list.length ? list.map(job => `
     <article class="queue-card">
-      <div class="queue-icon">${icon("play")}</div><div class="queue-info"><h4>${esc(job.filename)}</h4><p>${esc(job.preset)} MP4 · ${readableSize(job.size)}</p><div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div><span class="status ${esc(job.status)}">${esc(job.status)}</span>${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}</div>
-      <div class="queue-right"><b>${job.progress}%</b><p>${job.status === "Done" ? `<a class="job-link" href="${esc(apiUrl("/api/download/" + job.id))}">Download</a>` : ""}</p>${job.status === "Processing" ? "" : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete</button>`}</div>
+      <div class="queue-icon">${icon("play")}</div><div class="queue-info"><h4>${esc(job.filename)}</h4><p>${esc(job.operation === "compress" ? "Compress · " + (job.compression || "Balanced") : job.preset + " MP4")} · ${readableSize(job.size)}</p><div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div><span class="status ${esc(job.status)}">${esc(job.status)}</span>${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}${job.notice ? `<p class="job-notice">${esc(job.notice)}</p>` : ""}</div>
+      <div class="queue-right"><b>${job.progress}%</b><p>${job.status === "Done" ? `<a class="job-link" href="#" data-download-job="${esc(job.id)}">Download</a>` : ""}</p>${job.status === "Processing" || job.status === "Queued" ? `<button class="delete-video" type="button" data-cancel-job="${esc(job.id)}">Cancel</button>` : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete</button>`}</div>
     </article>`).join("") : `<div class="empty-state compact">${icon("clock", "empty-icon")}<h3>No active conversions</h3><p>When you upload a clip, its progress will appear here.</p><button class="primary" data-go="upload">Upload a clip</button></div>`;
 }
 
 // Delete actions are delegated because library and queue cards are re-rendered.
 document.addEventListener("click", async event => {
+  const downloadLink = event.target.closest("[data-download-job]");
+  if (downloadLink) {
+    event.preventDefault();
+    const id = downloadLink.dataset.downloadJob;
+    downloadLink.textContent = "Preparing download...";
+    try {
+      const response = await fetch(apiUrl("/api/download/" + encodeURIComponent(id)), {headers: {"X-Owner-Key": ownerKey}});
+      if (!response.ok) {
+        let message = "Download failed.";
+        try { message = (await response.json()).error || message; } catch {}
+        throw new Error(message);
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const job = jobs.get(id);
+      const baseName = job?.filename?.replace(/\.[^.]+$/, "") || "video";
+      const suffix = job?.operation === "compress" ? "compressed" : job?.preset || "converted";
+      a.download = baseName + "-" + suffix + ".mp4";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) { toast(error.message); }
+    finally { downloadLink.textContent = "Download MP4"; }
+    return;
+  }
+  const cancelButton = event.target.closest("[data-cancel-job]");
+  if (cancelButton) {
+    const id = cancelButton.dataset.cancelJob;
+    cancelButton.disabled = true;
+    cancelButton.textContent = "Cancelling...";
+    try {
+      await apiJson("/api/jobs/" + encodeURIComponent(id) + "/cancel", {method:"POST", headers: {"X-Owner-Key": ownerKey}});
+      const job = jobs.get(id);
+      if (job) { job.status = "Cancelled"; job.progress = 0; }
+      renderJobs();
+      toast("Conversion cancelled.");
+    } catch (error) { cancelButton.disabled = false; cancelButton.textContent = "Cancel"; toast(error.message); }
+    return;
+  }
   const button = event.target.closest("[data-delete-job]");
   if (!button) return;
   const jobId = button.dataset.deleteJob;
@@ -111,7 +189,7 @@ document.addEventListener("click", async event => {
   button.disabled = true;
   button.textContent = "Deleting...";
   try {
-    await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, {method: "DELETE"});
+    await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, {method: "DELETE", headers: {"X-Owner-Key": ownerKey}});
     jobs.delete(jobId);
     renderJobs();
     toast("Video and its files were deleted.");
@@ -142,36 +220,78 @@ fileInput.addEventListener("change", () => {
   }
 }));
 
+const operationSelect = $("operation");
+const selectedQuality = () => [...document.querySelectorAll('input[name="quality"]:checked')].map(input => input.value);
+const compressionSelect = $("compression");
+function updateOperationControls() {
+  const isCompress = operationSelect.value === "compress";
+  $("conversion-controls").hidden = isCompress;
+  $("compression-controls").hidden = !isCompress;
+  $("target-size-field").hidden = compressionSelect.value !== "target";
+  $("upload-button").textContent = isCompress ? "Start compression" : "Start conversion";
+}
+operationSelect.addEventListener("change", updateOperationControls);
+compressionSelect.addEventListener("change", updateOperationControls);
+updateOperationControls();
+
 $("upload-form").addEventListener("submit", async event => {
   event.preventDefault();
   const file = fileInput.files[0];
   if (!file) return $("form-message").textContent = "Please choose a video file.";
   if (file.size > 500 * 1024 * 1024) return $("form-message").textContent = "This file is larger than 500 MB.";
+  const operation = $("operation").value;
+  const qualities = selectedQuality();
+  if (operation === "convert" && qualities.length === 0) {
+    $("form-message").textContent = "Select at least one output quality.";
+    return;
+  }
   $("upload-button").disabled = true;
   $("upload-button").textContent = "Uploading...";
+  $("cancel-upload").hidden = false;
+  $("upload-progress").hidden = false;
+  $("upload-progress").value = 0;
   $("form-message").textContent = "Uploading your video...";
+
   const form = new FormData();
   form.append("video", file);
-  form.append("preset", $("preset").value);
+  form.append("owner_key", ownerKey);
+  form.append("preset", qualities[0] || "720p");
+  form.append("presets", qualities.join(","));
+  form.append("operation", $("operation").value);
+  form.append("compression", $("compression").value);
+  form.append("target_size_mb", $("target-size-mb").value);
   form.append("enhance", $("enhance-sharpness").checked ? "true" : "false");
   try {
-    const result = await apiJson("/api/upload", {method:"POST", body:form});
-    result.localAdded = Date.now();
-    jobs.set(result.id, result);
+    const result = await uploadJson("/api/upload", form, (loaded, total) => {
+      const percent = Math.round(loaded / total * 100);
+      $("upload-progress").value = percent;
+      $("form-message").textContent = `Uploading ${percent}% · ${readableSize(loaded / 1024 / 1024)} of ${readableSize(total / 1024 / 1024)}`;
+    });
+    const createdJobs = result.jobs || [result];
+    createdJobs.forEach(job => {
+      job.localAdded = Date.now();
+      jobs.set(job.id, job);
+    });
     renderJobs();
     $("upload-form").reset();
+    updateOperationControls();
     $("file-picked").textContent = "";
-    $("form-message").textContent = "Upload complete. Conversion has started.";
+    $("form-message").textContent = operation === "compress" ? "Upload complete. Compression has started." : "Upload complete. Conversion has started.";
     toast("Your video has been added to the queue.");
     showPage("queue");
     pollJobs();
   } catch (error) {
     $("form-message").textContent = error.message;
   } finally {
+    activeUpload = null;
+    $("cancel-upload").hidden = true;
+    $("upload-progress").hidden = true;
+    $("upload-progress").value = 0;
     $("upload-button").disabled = false;
-    $("upload-button").textContent = "Start conversion";
+    updateOperationControls();
   }
 });
+$("cancel-upload").addEventListener("click", () => activeUpload?.abort());
 
 let polling = false;
 const hasActiveJobs = () => [...jobs.values()].some(job => job.status === "Queued" || job.status === "Processing");
@@ -180,7 +300,7 @@ async function pollJobs() {
   polling = true;
   try {
     const started = Date.now();
-    const latest = await apiJson("/api/jobs");
+    const latest = await apiJson("/api/jobs", {headers: {"X-Owner-Key": ownerKey}});
     // A restarted server forgets its queue; don't leave those jobs spinning forever.
     // (Only judge jobs that existed before this poll began; a poll that started earlier can't list them.)
     const known = new Set(latest.map(job => job.id));

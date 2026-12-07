@@ -7,6 +7,7 @@ const root = document.documentElement, $ = id => document.getElementById(id);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const small = Math.min(innerWidth, innerHeight) < 620 || (navigator.deviceMemory && navigator.deviceMemory < 4);
 const saver = navigator.connection?.saveData;
+const isSkipped = () => root.classList.contains('intro-skipped');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 // Real GPU only. Software WebGL (no driver, remote desktop, acceleration switched off in the
 // browser) would make every frame crawl, so those machines get the CSS entrance instead.
@@ -33,14 +34,19 @@ async function boot() {
   if (!window.gsap || !window.ScrollTrigger) throw new Error('GSAP unavailable');
   const [{ Director }, { Story }] = await Promise.all([import('./director.js'), import('./story.js')]);
   await Promise.race([Promise.all([document.fonts.load('250 40px "Mona Wide"'), document.fonts.load('400 16px "Mona Sans"')]), sleep(2500)]);
+  if (isSkipped()) return;
 
   // film, or stills when scrubbing is not possible or not wanted
   const loading = reduced || saver ? Promise.reject(new Error('stills')) : film.load(small ? '/assets/media/cosmos-720.mp4' : '/assets/media/cosmos-1080.mp4');
-  loading.catch(() => { film.failed = true; film.enableStills(); }).finally(() => { filmSettled = true; });
-  setTimeout(() => { if (!film.ready) film.enableStills(); }, 9000); // slow line: scroll through stills meanwhile
+  loading.catch(() => { if (!isSkipped()) { film.failed = true; film.enableStills(); } }).finally(() => { filmSettled = true; });
+  setTimeout(() => { if (!isSkipped() && !film.ready) film.enableStills(); }, 9000); // slow line: scroll through stills meanwhile
 
   if (!reduced && hasGL()) {
-    try { const { Cosmos } = await import('./cosmos.js'); cosmos = new Cosmos($('cosmos'), { small }); }
+    try {
+      const { Cosmos } = await import('./cosmos.js');
+      if (isSkipped()) return;
+      cosmos = new Cosmos($('cosmos'), { small });
+    }
     catch (error) { console.warn('WebGL layer disabled:', error.message); cosmos = null; }
   }
 
@@ -51,6 +57,7 @@ async function boot() {
   if (reduced) finish(false);
   else {
     const { Overture, FlatOverture } = await import('./overture.js');
+    if (isSkipped()) return;
     overture = cosmos ? new Overture(cosmos.renderer, { small }) : new FlatOverture($('overture-keys'));
     if (!cosmos) loader.classList.add('no-gl');
     overture.resize($('cosmos').clientWidth, $('cosmos').clientHeight);
@@ -63,6 +70,7 @@ async function boot() {
   addEventListener('resize', () => {
     clearTimeout(timer);
     timer = setTimeout(() => {
+      if (isSkipped()) return;
       cosmos?.resize(); overture?.resize($('cosmos').clientWidth, $('cosmos').clientHeight);
       if (innerWidth !== w || !matchMedia('(hover: none)').matches) { w = innerWidth; story.build(); cosmos?.setLines(story.lines); }
     }, 160);
@@ -75,7 +83,7 @@ const started = performance.now();
 const stage = $('stage'), stageFilm = $('stage-film'), frameEl = $('app-frame');
 let veil = -1, tilt = '', parallax = '';
 function frame(d, dt, real) {
-  if (root.classList.contains('intro-skipped')) return;
+  if (isSkipped()) return;
   film.seek(d.film);
   story.update(d.progress);
 
@@ -122,6 +130,7 @@ function finish(force) {
 }
 function leave(withSound) { Sound.set(withSound); if (withSound) Sound.unlock(); labelSound(); overture ? overture.player.leave() : finish(false); }
 function skipIntro() {
+  if (isSkipped()) return;
   if (overture && cosmos) overture.dispose();
   overture = null;
   Sound.set(false);
@@ -131,16 +140,19 @@ function skipIntro() {
   root.classList.add('intro-skipped', 'in-workspace');
   behind.forEach(el => { el.inert = false; });
   entered = true;
-  film.video.pause();
+  director?.destroy();
+  film.destroy();
   frameEl.style.transform = 'none';
-  $('app').scrollIntoView({ behavior: 'instant', block: 'start' });
+  const app = $('app');
+  app.focus({ preventScroll: true });
+  app.scrollIntoView({ behavior: 'instant', block: 'start' });
 }
 $('enter-sound').addEventListener('click', () => leave(true));
 $('enter-quiet').addEventListener('click', () => leave(false));
 $('skip-intro').addEventListener('click', skipIntro);
 addEventListener('keydown', event => {
-  if (event.key === 'Escape') {
+  if (event.key === 'Escape' && root.classList.contains('is-entering')) {
     if (overture) leave(Sound.on);
-    else if (!root.classList.contains('intro-skipped')) skipIntro();
+    else skipIntro();
   }
 });

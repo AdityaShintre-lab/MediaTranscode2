@@ -1,4 +1,4 @@
-// Scroll-scrubbed film. The whole file is buffered up front, then currentTime follows
+// Scroll-scrubbed film. The browser streams the video, then currentTime follows
 // scroll. Only one seek is ever in flight, so fast scrolling drops frames instead of
 // queueing them, and the last decoded frame stays on screen until the next is ready.
 const FPS = 30;
@@ -11,6 +11,7 @@ export class Film {
   constructor({ video, holder, duration = 24 }) {
     this.video = video; this.holder = holder; this.duration = duration;
     this.ready = false; this.failed = false;
+    this.lifetime = new AbortController();
     this.want = 0; this.shown = -1; this.busy = false; this.busySince = 0;
     this.stills = [holder.querySelector('.stage-still')]; this.still = 0; this.stillsOn = false;
   }
@@ -18,20 +19,16 @@ export class Film {
   // Resolves once scrubbing is possible; rejects if it never will be.
   async load(url) {
     const v = this.video;
-    v.addEventListener('seeked', () => { this.busy = false; this.reveal(); this.pump(); });
-    try {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error('film ' + res.status);
-      this.blobUrl = URL.createObjectURL(await res.blob());
-      v.src = this.blobUrl;
-    } catch (e) {
-      v.src = url; // streaming fallback; the server supports range requests
-    }
-    v.preload = 'auto';
-    v.load();
+    const { signal } = this.lifetime;
+    v.addEventListener('seeked', () => { this.busy = false; this.reveal(); this.pump(); }, { signal });
+    // Stream the video directly instead of downloading the full file into a Blob first.
+    // Metadata preload lets the browser fetch only what it needs initially.
     await new Promise((ok, no) => {
-      v.addEventListener('loadeddata', ok, { once: true });
-      v.addEventListener('error', () => no(new Error('film cannot be decoded')), { once: true });
+      v.addEventListener('loadedmetadata', ok, { once: true, signal });
+      v.addEventListener('error', () => no(new Error('film cannot be decoded')), { once: true, signal });
+      signal.addEventListener('abort', () => no(signal.reason), { once: true });
+      v.preload = 'metadata';
+      v.src = url;
     });
     if (v.duration && isFinite(v.duration)) this.duration = v.duration;
     this.ready = true;
@@ -43,7 +40,7 @@ export class Film {
   prime() {
     const kick = () => { const p = this.video.play(); if (p) p.then(() => { this.video.pause(); this.shown = -1; this.pump(); }).catch(() => {}); };
     kick();
-    addEventListener('touchend', kick, { once: true, passive: true });
+    addEventListener('touchend', kick, { once: true, passive: true, signal: this.lifetime.signal });
   }
 
   seek(t) { this.want = t; this.ready ? this.pump() : this.showStill(t); }
@@ -77,5 +74,11 @@ export class Film {
     if (best === this.still) return;
     this.stills[this.still].classList.remove('is-on'); this.stills[best].classList.add('is-on'); this.still = best;
   }
-  destroy() { if (this.blobUrl) URL.revokeObjectURL(this.blobUrl); }
+  destroy() {
+    this.lifetime.abort();
+    this.ready = false;
+    this.video.pause();
+    this.video.removeAttribute('src');
+    this.video.load();
+  }
 }
