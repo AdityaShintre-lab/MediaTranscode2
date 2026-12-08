@@ -1,30 +1,30 @@
-# MediaTranscode
+# MediaTranscode2
 
-A small local video-conversion web app built with HTML, CSS, JavaScript, Python Flask and FFmpeg.
+Convert and compress videos in your browser with a local Flask server and FFmpeg. Upload an MP4, MOV or MKV, track the job, and download an MP4 at 1080p, 720p or 480p.
 
-## Run on Windows
+Start here to try the standalone converter. [MediaTranscode](https://github.com/AdityaShintre-lab/MediaTranscode) contains the original team project, a separate FastAPI and React app for managing video assets and transcoding jobs.
 
-1. Install FFmpeg and add its `bin` folder to Windows PATH.
-2. Open this folder in VS Code.
-3. In PowerShell, run:
+## Windows quickstart
+
+Install Git, Python 3 and FFmpeg. Make sure `ffmpeg` and `ffprobe` are available in PowerShell. Then clone the repo and start the local server.
 
 ```powershell
+git clone https://github.com/AdityaShintre-lab/MediaTranscode2.git
+cd MediaTranscode2
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-python backend/app.py
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe backend/app.py
 ```
 
-If PowerShell says running scripts is disabled, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` first. It only affects that window.
-
-4. Open http://127.0.0.1:8000 in Chrome, Edge or Firefox.
-
-Check that FFmpeg is available:
+Keep the server running. To make a two-second sample clip, run this in a second PowerShell window.
 
 ```powershell
-ffmpeg -version
-ffprobe -version
+ffmpeg -f lavfi -i 'testsrc2=size=1920x1080:rate=24' -t 2 -c:v libx264 -pix_fmt yuv420p sample-input.mp4
 ```
+
+1. Open [the local app](http://127.0.0.1:8000) and click **Skip intro**.
+2. Open **Upload Clip**, choose `sample-input.mp4`, leave **720p** selected, and click **Start conversion**.
+3. When the job is **Done**, click **Download MP4** in **Video Library**. The result is a two-second, 1280 × 720 MP4.
 
 ## Features
 
@@ -35,7 +35,7 @@ ffprobe -version
 - FFmpeg conversion with progress updates
 - Optional enhanced upscaling: Lanczos scaling, temporal denoising, controlled edge sharpening and subtle contrast/colour recovery
 - Native Windows Intel Quick Sync H.264 attempt with automatic libx264 CPU fallback; libx264 CRF 18 on other systems
-- Queue status, cancellation, browser-session-owned job listing/download/delete controls
+- Queue status, cancellation, retry for temporary failures, and browser-session-owned job listing/download/delete controls
 - Temporary source cleanup and configurable finished-job retention
 - Responsive layout
 
@@ -43,7 +43,7 @@ ffprobe -version
 
 The page opens on a wall of ivory and obsidian slabs that is played like a phrase, then parts onto a single star. From there scrolling drives everything: the star swells, explodes, its debris scatters and settles into a galaxy, and the camera dives into it and arrives at the workspace.
 
-- **Film:** `frontend/assets/media/cosmos-1080.mp4` (phones get `cosmos-720.mp4`). Scrolling sets its `currentTime`; the browser streams it directly instead of buffering the entire file into a Blob. It is an original render.
+- **Film:** `frontend/media/cosmos-1080.mp4` (phones get `cosmos-720.mp4`). Scrolling sets its `currentTime`; the browser streams it directly instead of buffering the entire file into a Blob. It is an original render.
 - **Lettering:** every line is assembled from particles that share the page's 3D perspective, on the same clock as the film.
 - **Sound:** off by default. *Enter with sound* or the **Sound** button turns it on; all notes are synthesized in the browser.
 - **Fallbacks:** stills replace the film when video cannot play, when the browser asks to save data, and for visitors who prefer reduced motion. Without WebGL the slabs are drawn in CSS and the particles are skipped. The workspace works in every case.
@@ -75,16 +75,15 @@ node encode.mjs
 
 The earlier film-frame flight (`frontend/frames/`, `tools/make_frames.py`) is kept in the repository but the page no longer loads it.
 
-## Draft upgrade branch
+## Run the tests
 
-The `feature/production-upgrades` branch contains ongoing work (compressor, multiple output qualities, browser-session ownership, cancellation, limits, tests and draft policy pages). It is not production-ready until real-video/browser testing and release review are completed. Production `main` is intentionally unchanged.
-
-Run API smoke tests locally:
+From the repo folder, with the quickstart dependencies installed, run:
 
 ```powershell
-pip install -r requirements.txt
-python -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
+
+See [the release checklist](RELEASE_CHECKLIST.md) for browser, hosting and release review.
 
 ## Simple project structure
 
