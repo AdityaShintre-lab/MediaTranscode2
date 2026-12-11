@@ -12,6 +12,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, localcontext
+from fractions import Fraction
 from collections import deque, defaultdict
 from contextlib import suppress
 from dataclasses import dataclass
@@ -104,6 +105,7 @@ class RetrySource:
     args: tuple
     size: int
     expires: float
+    part_bytes: int = 0
 
 
 RETRY_TTL_SECONDS = 600
@@ -278,7 +280,7 @@ def video_info(path):
     command = [
         "ffprobe", "-v", "error", "-protocol_whitelist", "file",
         "-f", input_demuxer(path), "-show_entries",
-        "format=duration:stream=codec_type,codec_name,codec_tag_string,profile,pix_fmt,level,field_order,width,height,color_transfer"
+        "format=duration:stream=codec_type,codec_name,codec_tag_string,profile,pix_fmt,level,field_order,width,height,color_transfer,avg_frame_rate,r_frame_rate,nb_frames,start_time"
         ":stream_side_data=side_data_type,rotation:stream_tags=rotate", "-of", "json", str(path)
     ]
     result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=30)
@@ -309,6 +311,10 @@ def video_info(path):
     return {
         "duration": round(duration, 1),
         "duration_exact": duration,
+        "frame_rate": video.get("avg_frame_rate", ""),
+        "nominal_rate": video.get("r_frame_rate", ""),
+        "frame_count": _safe_int(video.get("nb_frames")),
+        "start_time": video.get("start_time"),
         "has_audio": audio is not None,
         "copy_compatible_audio": audio is None or (audio.get("codec_name") == "aac" and audio.get("profile") == "LC"),
         "copy_compatible_video": (
@@ -449,9 +455,19 @@ def release_source_reference(source):
         release_source_reference_locked(source)
 
 
+def saved_parts(output, job_id):
+    return sorted(output.parent.glob(f"checkpoint-{job_id}-[0-9][0-9][0-9].mp4"))
+
+
+def remove_parts(output, job_id):
+    for part in saved_parts(output, job_id):
+        part.unlink(missing_ok=True)
+
+
 def drop_retry_source_locked(job_id):
     retry = retry_sources.pop(job_id, None)
     if retry:
+        remove_parts(retry.output, job_id)
         release_source_reference_locked(retry.source)
 
 
@@ -469,13 +485,15 @@ def retain_retry_source_locked(job_id, source, output, args):
         return
     try:
         size = source.stat().st_size
+        part_bytes = sum(part.stat().st_size for part in saved_parts(output, job_id))
     except OSError:
         return
     retained = {retry.source.name: retry.size for retry in retry_sources.values()}
+    retained_part_bytes = sum(retry.part_bytes for retry in retry_sources.values())
     retained[source.name] = size
-    if sum(retained.values()) > MAX_RETRY_BYTES:
+    if sum(retained.values()) + retained_part_bytes + part_bytes > MAX_RETRY_BYTES:
         return
-    retry_sources[job_id] = RetrySource(source, output, args, size, now + RETRY_TTL_SECONDS)
+    retry_sources[job_id] = RetrySource(source, output, args, size, now + RETRY_TTL_SECONDS, part_bytes)
     source_refcounts[source.name] = source_refcounts.get(source.name, 0) + 1
 
 
@@ -504,7 +522,7 @@ def validate_output(output, source_info):
     return None
 
 
-def run_ffmpeg(command, job_id, total_duration):
+def run_ffmpeg(command, job_id, total_duration, *, offset=0, deadline=None):
     """Run FFmpeg while forwarding progress into the in-memory job record."""
     notes = deque(maxlen=8)
     # Starting and registering the process under the same lock closes the gap where
@@ -519,6 +537,7 @@ def run_ffmpeg(command, job_id, total_duration):
         )
         active_processes[job_id] = process
     started = time.monotonic()
+    deadline = started + MAX_JOB_TIMEOUT_SECONDS if deadline is None else deadline
     last_progress_at = started
     latest_media_time = 0
     watchdog_lock = threading.Lock()
@@ -537,7 +556,7 @@ def run_ffmpeg(command, job_id, total_duration):
             if finished or process.poll() is not None:
                 return
             now = time.monotonic()
-            runtime_remaining = started + MAX_JOB_TIMEOUT_SECONDS - now
+            runtime_remaining = deadline - now
             stall_remaining = last_progress_at + FFMPEG_STALL_TIMEOUT_SECONDS - now
             next_check = min(runtime_remaining, stall_remaining)
             if next_check > 0:
@@ -548,7 +567,7 @@ def run_ffmpeg(command, job_id, total_duration):
                 process.kill()
 
     with watchdog_lock:
-        timer = schedule_watchdog(min(MAX_JOB_TIMEOUT_SECONDS, FFMPEG_STALL_TIMEOUT_SECONDS))
+        timer = schedule_watchdog(max(0, min(deadline - started, FFMPEG_STALL_TIMEOUT_SECONDS)))
     try:
         for line in process.stdout:
             if line.startswith(("out_time_us=", "out_time_ms=")):
@@ -560,7 +579,7 @@ def run_ffmpeg(command, job_id, total_duration):
                         if current > latest_media_time:
                             latest_media_time = current
                             last_progress_at = time.monotonic()
-                    progress = min(99, int(current / max(total_duration, 1) * 100))
+                    progress = min(99, int((offset + current) / max(total_duration, 1) * 100))
                     with lock:
                         if job_id in jobs:
                             jobs[job_id]["progress"] = max(jobs[job_id]["progress"], progress)
@@ -594,6 +613,81 @@ def run_ffmpeg(command, job_id, total_duration):
             total_duration / 1_000_000, progress,
         )
     return code, notes
+
+
+def checkpoint_shape(info):
+    """Use frame-accurate checkpoints for video with a known regular frame timeline."""
+    count = info.get("frame_count", 0)
+    try:
+        rate = Fraction(info.get("frame_rate", ""))
+        if not 1 <= rate <= 120 or rate != Fraction(info.get("nominal_rate", "")):
+            return None
+        if float(info.get("start_time") or 0) != 0:
+            return None
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    duration = info["duration"]
+    if duration < 30 or count <= 0 or abs(count / float(rate) - duration) > 0.12:
+        return None
+    return count, rate
+
+
+def encode_checkpoints(job_id, source, output, command_prefix, filters, video_args, audio_args, total, shape):
+    frame_count, rate = shape
+    chunk_frames = int(15 * rate)
+    # Use fixed track timescales and assemble audio from the original once, so no
+    # per-part AAC priming or audio timestamp resets enter the final MP4.
+    deadline = time.monotonic() + MAX_JOB_TIMEOUT_SECONDS
+    progress_args = ["-progress", "pipe:1", "-nostats"]
+    input_at = command_prefix.index("-i")
+    pending = output.with_suffix(".part.mp4")
+    manifest = output.with_suffix(".ffconcat")
+
+    def run(command, offset):
+        if is_cancelled(job_id):
+            raise JobCancelled()
+        if time.monotonic() >= deadline:
+            raise RetryableJobError("Video processing took too long. Retry from the last saved part.")
+        code, _ = run_ffmpeg(command, job_id, total, offset=offset, deadline=deadline)
+        if code == CANCELLED or is_cancelled(job_id):
+            raise JobCancelled()
+        if code != 0:
+            raise RetryableJobError("Video processing stopped. Retry if available.")
+
+    try:
+        parts = []
+        for index, first in enumerate(range(0, frame_count, chunk_frames)):
+            part = output.parent / f"checkpoint-{job_id}-{index:03d}.mp4"
+            parts.append(part)
+            if part.is_file():
+                continue
+            if shutil.disk_usage(output.parent).free < MIN_UPLOAD_DISK_HEADROOM:
+                raise RetryableJobError("Temporary storage is low. Retry if available.")
+            # Seek just before the next frame. Accurate input seeking discards frames
+            # before this timestamp, while avoiding rounding past the boundary frame.
+            seek = max(0, (first - Fraction(1, 4)) / rate)
+            frames = min(chunk_frames, frame_count - first)
+            args = list(command_prefix[:input_at]) + ["-ss", f"{float(seek):.6f}"] + command_prefix[input_at:input_at + 2]
+            args += ["-map", "0:v:0", "-an"] + filters + video_args + [
+                "-frames:v", str(frames), "-video_track_timescale", "120000",
+            ]
+            run(args + progress_args + [str(pending)], int(first / rate * 1_000_000))
+            details = video_info(pending)
+            if details["frame_count"] != frames:
+                raise RetryableJobError("The encoder could not save a complete video part. Retry if available.")
+            pending.replace(part)
+            with lock:
+                jobs[job_id]["checkpoint_progress"] = min(99, (first + frames) * 100 // frame_count)
+        manifest.write_text("ffconcat version 1.0\n" + "".join(f"file '{part.name}'\n" for part in parts), encoding="ascii")
+        run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-protocol_whitelist", "file", "-f", "concat", "-safe", "1", "-i", str(manifest),
+            "-protocol_whitelist", "file", "-f", input_demuxer(source), "-i", str(source),
+            "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy",
+        ] + audio_args + ["-movflags", "+faststart"] + progress_args + [str(output)], 0)
+    finally:
+        pending.unlink(missing_ok=True)
+        manifest.unlink(missing_ok=True)
 
 
 def convert(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0):
@@ -713,39 +807,51 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18",
             ] + memory_args))
 
-        last_notes = deque(maxlen=8)
-        for index, (encoder_name, encoder_args) in enumerate(encoder_attempts):
-            if is_cancelled(job_id):
-                raise JobCancelled()
-            output.unlink(missing_ok=True)
-            command = command_prefix + encoder_args + command_suffix
-            # Keep progress arguments after the encoder options and before the output path.
-            code, notes = run_ffmpeg(command, job_id, total)
-            last_notes = notes
-            if is_cancelled(job_id) or code == CANCELLED:
-                raise JobCancelled()
-            if code == 0 and encoder_name == "copy":
-                copy_error = validate_output(output, info)
-                if copy_error:
-                    notes.append(copy_error)
-                    code = 1
-            if code == 0:
-                with lock:
-                    jobs[job_id]["encoder"] = encoder_name
-                break
-            if "FFmpeg exceeded its processing time limit." in notes:
-                raise RetryableJobError("Video processing took too long. Retry if available, or use a shorter video or lower output quality.")
-            app.logger.warning(
-                "FFmpeg %s attempt failed for job %s (exit %s): %s",
-                encoder_name, job_id, code, " | ".join(notes)
-            )
-            if index == len(encoder_attempts) - 1:
-                if any(line.endswith("Resource temporarily unavailable") for line in notes):
-                    raise RetryableJobError(RETRY_ERROR)
-                raise JobError("FFmpeg could not convert this video. Please try a different file or output quality.")
+        shape = checkpoint_shape(info) if (
+            operation == "convert" and preset == "720p" and not enhance and not info.get("is_hdr")
+            and encoder_attempts[0][0] != "copy"
+        ) else None
+        if shape:
+            encoder_name = "libx264"
+            _, args = encoder_attempts[-1]
+            video_args = args[len(filter_args) + len(audio_args):]
+            encode_checkpoints(job_id, source, output, command_prefix, filter_args, video_args, audio_args, total, shape)
             with lock:
-                jobs[job_id]["progress"] = 0
-                jobs[job_id]["encoder_fallback"] = True
+                jobs[job_id]["encoder"] = encoder_name
+        else:
+            last_notes = deque(maxlen=8)
+            for index, (encoder_name, encoder_args) in enumerate(encoder_attempts):
+                if is_cancelled(job_id):
+                    raise JobCancelled()
+                output.unlink(missing_ok=True)
+                command = command_prefix + encoder_args + command_suffix
+                # Keep progress arguments after the encoder options and before the output path.
+                code, notes = run_ffmpeg(command, job_id, total)
+                last_notes = notes
+                if is_cancelled(job_id) or code == CANCELLED:
+                    raise JobCancelled()
+                if code == 0 and encoder_name == "copy":
+                    copy_error = validate_output(output, info)
+                    if copy_error:
+                        notes.append(copy_error)
+                        code = 1
+                if code == 0:
+                    with lock:
+                        jobs[job_id]["encoder"] = encoder_name
+                    break
+                if "FFmpeg exceeded its processing time limit." in notes:
+                    raise RetryableJobError("Video processing took too long. Retry if available, or use a shorter video or lower output quality.")
+                app.logger.warning(
+                    "FFmpeg %s attempt failed for job %s (exit %s): %s",
+                    encoder_name, job_id, code, " | ".join(notes)
+                )
+                if index == len(encoder_attempts) - 1:
+                    if any(line.endswith("Resource temporarily unavailable") for line in notes):
+                        raise RetryableJobError(RETRY_ERROR)
+                    raise JobError("FFmpeg could not convert this video. Please try a different file or output quality.")
+                with lock:
+                    jobs[job_id]["progress"] = 0
+                    jobs[job_id]["encoder_fallback"] = True
 
         if target_cap is not None and output.is_file() and output.stat().st_size > target_cap:
             retry_budget = target_cap * target_cap * 92 // (output.stat().st_size * 100)
@@ -844,7 +950,11 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
                     retain_retry_source_locked(job_id, source, output,
                                                (preset, enhance, operation, compression, target_size_mb))
             finally:
-                release_source_reference_locked(source)
+                try:
+                    if job_id not in retry_sources:
+                        remove_parts(Path(output), job_id)
+                finally:
+                    release_source_reference_locked(source)
 
 
 def purge_old_files():
@@ -852,6 +962,7 @@ def purge_old_files():
     cutoff = time.time() - CLEANUP_AFTER_HOURS * 3600
     with lock:
         active = {i for i, j in jobs.items() if j["status"] in ("Queued", "Processing")}
+        protected_parts = active | set(retry_sources)
         active_groups = {jobs[i].get("group_id", i) for i in active}
         active_sources = set(source_refcounts)
         for job_id in [i for i in jobs if i not in active and created.get(i, 0) < cutoff]:
@@ -861,7 +972,7 @@ def purge_old_files():
     for folder in (UPLOADS, CONVERTED):
         for path in folder.iterdir():
             try:
-                busy = path.name in active_sources or any(path.name.startswith(f"{i}_") for i in active) or any(
+                busy = any(path.name.startswith(f"checkpoint-{i}-") for i in protected_parts) or path.name in active_sources or any(path.name.startswith(f"{i}_") for i in active) or any(
                     path.name.startswith(f"{group_id}_") for group_id in active_groups
                 )
                 if path.is_file() and not busy and path.stat().st_mtime < cutoff:
@@ -1178,7 +1289,7 @@ def retry_job(job_id):
         except RuntimeError:
             return jsonify(error="The video processor is restarting. Try again shortly."), 503
         retry_sources.pop(job_id)
-        job.update(status="Queued", progress=0, error="", output="", enhancement_applied=False)
+        job.update(status="Queued", progress=job.get("checkpoint_progress", 0), error="", output="", enhancement_applied=False)
         for field in ("encoder", "encoder_fallback", "notice", "output_size", "size_change_percent"):
             job.pop(field, None)
         created[job_id] = now

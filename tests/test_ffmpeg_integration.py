@@ -6,6 +6,9 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
+
+from backend.app import run_ffmpeg, saved_parts
 
 from backend.app import app, CONVERTED, UPLOADS, OWNER_KEY_MIN_LENGTH, lock, upload_attempts
 
@@ -120,6 +123,61 @@ class FFmpegIntegrationTests(unittest.TestCase):
                     "video_bytes": video.read(),
                     "verify_streams": self.stream_hashes(fixture),
                 })
+
+    def test_720p_retry_reuses_completed_video_parts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = os.path.join(directory, "source.mp4")
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=12",
+                "-t", "31", "-c:v", "libx264", "-pix_fmt", "yuv444p", fixture,
+            ], check=True, timeout=30)
+            offsets = []
+
+            def interrupt_once(command, job, duration, **kwargs):
+                if "-frames:v" in command:
+                    offsets.append(kwargs["offset"])
+                    if len(offsets) == 2:
+                        return -9, ["Interrupted test encode"]
+                return run_ffmpeg(command, job, duration, **kwargs)
+
+            def wait_for(predicate):
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    entries = self.client.get("/api/jobs", headers=headers).json
+                    job = next(entry for entry in entries if entry["id"] == job_id)
+                    if predicate(job):
+                        return job
+                    time.sleep(0.05)
+                self.fail(f"Unexpected job state: {job}")
+
+            with patch("backend.app.run_ffmpeg", side_effect=interrupt_once):
+                with open(fixture, "rb") as source:
+                    response = self.client.post("/api/upload", data={
+                        "video": (io.BytesIO(source.read()), "checkpoint.mp4"),
+                        "owner_key": self.owner, "preset": "720p",
+                    })
+                self.assertEqual(response.status_code, 201)
+                job_id = response.json["id"]
+                headers = {"X-Owner-Key": self.owner}
+                url = f"/api/jobs/{job_id}"
+
+                try:
+                    failed = wait_for(lambda job: "retry_until" in job)
+                    self.assertEqual(failed["checkpoint_progress"], 48)
+                    resumed = self.client.post(url + "/retry", headers=headers)
+                    self.assertEqual(resumed.status_code, 202)
+                    self.assertEqual(resumed.json["progress"], 48)
+                    done = wait_for(lambda job: job["status"] == "Done")
+                    output = CONVERTED / done["output"]
+                    self.assertEqual(offsets, [0, 15_000_000, 15_000_000, 30_000_000])
+                    self.assertEqual(subprocess.check_output([
+                        "ffprobe", "-v", "error", "-select_streams", "v:0",
+                        "-show_entries", "stream=nb_frames", "-of", "csv=p=0", str(output),
+                    ], text=True, timeout=30).strip(), "372")
+                    wait_for(lambda job: not saved_parts(output, job_id))
+                finally:
+                    self.client.post(url + "/cancel", headers=headers)
+                    self.client.delete(url, headers=headers)
 
     def test_portrait_odd_sized_video_without_audio(self):
         with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as fixture:
