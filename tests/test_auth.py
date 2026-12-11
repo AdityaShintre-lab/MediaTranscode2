@@ -56,3 +56,16 @@ class ProfileAuthenticationTests(unittest.TestCase):
             self.assertEqual(response.status_code, 401)
         self.assertEqual(client.post("/api/auth/google", json={"credential": "test-token"}, headers=origin).status_code, 401)
         self.assertIsNone(client.get("/api/auth/session").json["profile"])
+
+    def test_multiple_configured_auth_origins(self):
+        app = Flask(__name__)
+        settings = {
+            "AUTH_ORIGIN": "https://mediatranscode.vercel.app, https://mediatranscode2.vercel.app",
+            "GOOGLE_SIGN_IN_CLIENT_ID": "test-client",
+            "AUTH_SESSION_SECRET": "x" * 48,
+        }
+        with patch.dict(os.environ, settings, clear=True):
+            register_auth(app)
+        client = app.test_client()
+        self.assertEqual(client.post("/api/auth/challenge", headers={"Origin": "https://mediatranscode2.vercel.app"}).status_code, 200)
+        self.assertEqual(client.post("/api/auth/challenge", headers={"Origin": "https://other.example"}).status_code, 403)

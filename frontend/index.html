@@ -13,6 +13,11 @@
   <meta name="twitter:card" content="summary">
   <meta name="theme-color" content="#03040b">
   <link rel="icon" href="/assets/media/icon.svg" type="image/svg+xml">
+  <script>
+    if (new URLSearchParams(location.search).get('intro') === '1') {
+      document.documentElement.classList.remove('intro-skipped', 'in-workspace');
+    }
+  </script>
   <script src="/assets/config.js"></script>
   <link rel="preload" href="/assets/fonts/mona-sans.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/assets/style.css">
@@ -24,7 +29,7 @@
     }
   </script>
   <script>
-    if (location.hostname === 'mediatranscode.vercel.app') {
+    if (location.hostname === 'mediatranscode.vercel.app' || location.hostname === 'mediatranscode2.vercel.app') {
       window.va = window.va || function () {
         (window.vaq = window.vaq || []).push(arguments);
       };
@@ -137,7 +142,7 @@
       <main class="main">
         <header class="topbar">
           <div><span class="eyebrow">Your creative workspace</span><h2 class="page-title" id="page-title">Video Library</h2></div>
-          <div class="top-actions"><span class="online-dot"></span><span class="online-text">System ready</span><button class="primary small" data-go="upload"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg> New upload</button></div>
+          <div class="top-actions"><span class="online-dot" id="health-dot"></span><span class="online-text" id="health-text">Checking server…</span><button class="primary small" data-go="upload"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg> New upload</button></div>
         </header>
 
         <section class="page active-page" id="library-page">
@@ -166,7 +171,7 @@
               <div id="compression-controls" hidden>
                 <label for="compression" style="display:block;margin-top:16px">Compression level</label>
                 <select id="compression"><option value="light">Light · Keep more quality</option><option value="balanced" selected>Balanced · Recommended</option><option value="strong">Strong · Smaller file</option><option value="target">Target file size · Verified limit</option></select>
-                <div id="target-size-field" hidden style="margin-top:14px"><label for="target-size-mb">Maximum output (MB)</label><input id="target-size-mb" type="number" min="0.03" max="500" step="0.01" value="50" style="display:block;width:100%;margin-top:8px;padding:12px;border-radius:10px;border:1px solid var(--line);background:#0c1026;color:var(--star)"><small class="form-note">The finished file is checked against this limit. Smaller targets can reduce resolution, frame rate, and audio quality.</small></div>
+                <div id="target-size-field" hidden style="margin-top:14px"><label for="target-size-mb">Maximum output (MB)</label><input id="target-size-mb" type="number" min="0.03" max="750" step="0.01" value="50" style="display:block;width:100%;margin-top:8px;padding:12px;border-radius:10px;border:1px solid var(--line);background:#0c1026;color:var(--star)"><small class="form-note">The finished file is checked against this limit. Smaller targets can reduce resolution, frame rate, and audio quality.</small></div>
                 <div class="form-note">Light, Balanced, and Strong keep the source resolution. Target file size can reduce it if needed.</div>
               </div>
             </div>
@@ -191,7 +196,7 @@
 
         <section class="page" id="presets-page">
           <div class="page-intro"><span class="eyebrow">Output settings</span><h2>Preset profiles</h2><p>Choose the balance of quality and file size that works for you.</p></div>
-          <div class="preset-grid"><article class="preset-card"><span class="preset-orb orb-full" aria-hidden="true"></span><h3>1080p</h3><p>Full HD · Best detail</p><span class="tag">High quality</span></article><article class="preset-card featured"><span class="preset-orb orb-mid" aria-hidden="true"></span><h3>720p</h3><p>HD · Balanced output</p><span class="tag">Recommended</span></article><article class="preset-card"><span class="preset-orb orb-small" aria-hidden="true"></span><h3>480p</h3><p>Standard · Smaller file</p><span class="tag">Smaller size</span></article></div>
+          <div class="preset-grid"><article class="preset-card" data-pick-preset="1080p" tabindex="0" role="button"><span class="preset-orb orb-full" aria-hidden="true"></span><h3>1080p</h3><p>Full HD · Best detail</p><span class="tag">High quality</span></article><article class="preset-card featured" data-pick-preset="720p" tabindex="0" role="button"><span class="preset-orb orb-mid" aria-hidden="true"></span><h3>720p</h3><p>HD · Balanced output</p><span class="tag">Recommended</span></article><article class="preset-card" data-pick-preset="480p" tabindex="0" role="button"><span class="preset-orb orb-small" aria-hidden="true"></span><h3>480p</h3><p>Standard · Smaller file</p><span class="tag">Smaller size</span></article></div>
         </section>
 
         <section class="page" id="profile-page" aria-labelledby="profile-heading">

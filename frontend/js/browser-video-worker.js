@@ -3,6 +3,12 @@ import {
   Output, QTFF, QUALITY_HIGH,
 } from "../vendor/mediabunny-1.66.7.min.mjs";
 
+const PRESET_BOXES = {
+  "1080p": [1920, 1080],
+  "720p": [1280, 720],
+  "480p": [854, 480],
+};
+
 self.onmessage = async ({ data: { file, preset, codec, cap, maxBytes } }) => {
   const input = new Input({ source: new BlobSource(file), formats: [MP4, QTFF, MATROSKA] });
   try {
@@ -23,7 +29,7 @@ self.onmessage = async ({ data: { file, preset, codec, cap, maxBytes } }) => {
       hardwareAcceleration: codec === "av1" ? "no-preference" : "prefer-hardware",
     };
     const audioOptions = { codec: "aac" };
-    const keepOriginalStreams = cap && file.size <= cap && inputCodec === codec &&
+    const keepOriginalStreams = cap && file.size <= cap * 0.95 && inputCodec === codec &&
       (!audio || await audio.getCodec() === "aac");
     if (cap && !keepOriginalStreams) {
       const rate = Math.floor((cap * 0.90 - 24576) * 8 / duration);
@@ -54,11 +60,14 @@ self.onmessage = async ({ data: { file, preset, codec, cap, maxBytes } }) => {
         if ((await track.computePacketStats(200)).averagePacketRate > fps) video.frameRate = fps;
       }
     } else if (!cap) {
-      const outputHeight = Number.parseInt(preset, 10);
-      const outputWidth = Math.max(2, Math.round(width * outputHeight / height / 2) * 2);
-      if (outputHeight > height || outputWidth > 1920 || (outputHeight * outputWidth) > 1920 * 1080) {
+      const [longSide, shortSide] = PRESET_BOXES[preset] || [1280, 720];
+      const [maxW, maxH] = height > width ? [shortSide, longSide] : [longSide, shortSide];
+      const factor = Math.min(maxW / width, maxH / height);
+      if (factor > 1.0001) {
         throw new Error("This output size needs server processing.");
       }
+      const outputWidth = Math.max(2, Math.floor(width * factor / 2) * 2);
+      const outputHeight = Math.max(2, Math.floor(height * factor / 2) * 2);
       if (outputHeight !== height || outputWidth !== width || inputCodec !== codec) {
         video.width = outputWidth;
         video.height = outputHeight;

@@ -1,14 +1,15 @@
 import errno
-import os
-import re
 import hashlib
 import hmac
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import threading
 import time
 import uuid
-import shutil
-import mimetypes
-import threading
-import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, localcontext
 from collections import deque, defaultdict
@@ -116,6 +117,11 @@ OWNER_KEY_MIN_LENGTH = 48
 UPLOAD_RATE_LIMIT = 4
 UPLOAD_RATE_WINDOW_SECONDS = 600
 MAX_VIDEO_DURATION_SECONDS = env_number("MAX_VIDEO_DURATION_SECONDS", 60 * 60)
+MAX_JOB_TIMEOUT_SECONDS = max(300, env_number("MAX_JOB_TIMEOUT_SECONDS", 60 * 60))
+MAX_OWNER_ACTIVE_JOBS = max(1, env_number("MAX_OWNER_ACTIVE_JOBS", 6))
+MEDIA_TOKEN_TTL_SECONDS = 900
+_raw_media_secret = os.environ.get("MEDIA_TOKEN_SECRET") or os.environ.get("AUTH_SESSION_SECRET")
+MEDIA_TOKEN_SECRET = _raw_media_secret.encode("utf-8") if _raw_media_secret else secrets.token_bytes(32)
 slots = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
 ALLOWED = {".mp4", ".mov", ".mkv"}
 PRESETS = {
@@ -156,6 +162,34 @@ def origin_allowed(origin):
 
 def owner_key_hash(owner_key):
     return hashlib.sha256(owner_key.encode("utf-8")).hexdigest()
+
+
+def create_media_token(job_id, ttl=MEDIA_TOKEN_TTL_SECONDS):
+    expires = int(time.time()) + ttl
+    payload = f"{job_id}:{expires}".encode("utf-8")
+    sig = hmac.new(MEDIA_TOKEN_SECRET, payload, hashlib.sha256).hexdigest()
+    return f"{expires}.{sig}", expires
+
+
+def verify_media_token(job_id, token):
+    if not token or "." not in token:
+        return False
+    exp_str, sig = token.split(".", 1)
+    try:
+        expires = int(exp_str)
+    except ValueError:
+        return False
+    if expires < int(time.time()):
+        return False
+    expected = hmac.new(MEDIA_TOKEN_SECRET, f"{job_id}:{expires}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def _safe_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def owned_job(job_id, owner_key):
@@ -278,7 +312,7 @@ def video_info(path):
             and video.get("profile") in {"Constrained Baseline", "Baseline", "Main", "High"}
             and video.get("pix_fmt") == "yuv420p"
             and video.get("field_order") == "progressive"
-            and 0 < (video.get("level") or 0) <= 42
+            and 0 < _safe_int(video.get("level")) <= 42
             and not is_hdr and not rotation
             and not any(side.get("side_data_type") == "Display Matrix" for side in video.get("side_data_list", []))
         ),
@@ -299,6 +333,12 @@ def require_supported_compression_size(info):
                                        or min(info["width"], info["height"]) > 1080):
         raise JobError("Preserving this video's resolution needs more memory. "
                        "Choose Convert video and select 1080p or lower, then compress that copy.")
+
+
+def require_supported_conversion_size(info):
+    width, height = info.get("width", 0), info.get("height", 0)
+    if CONVERSION_MEMORY_PROFILE and (max(width, height) > 4096 or width * height > 4096 * 2160):
+        raise JobError("This video exceeds the server's 4K input limit. Reduce the source resolution and try again.")
 
 
 def target_limit_bytes(size_mb):
@@ -345,8 +385,8 @@ def target_media_args(video_rate, audio_rate, info, filter_args):
 def target_encoder_args(rate, preset):
     return [
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", preset,
-        # Limit brief bitrate bursts so the first pass is less likely to exceed the file cap.
-        "-b:v", str(rate), "-maxrate", str(rate), "-bufsize", str(rate // 2),
+        # Allow a 1-second VBV buffer while capping peak rate for better visual quality.
+        "-b:v", str(rate), "-maxrate", str(rate), "-bufsize", str(rate),
     ]
 
 
@@ -368,13 +408,19 @@ def ffmpeg_has_filters(*filter_names):
     return available_ffmpeg_filters().issuperset(filter_names)
 
 
-def enhanced_output_size(width, height, preset):
-    """Fit the source inside the preset canvas without stretching portrait footage."""
-    max_width, max_height = PRESET_BOXES[preset]
+def fit_preset_box(width, height, preset):
+    """Fit the source inside an orientation-aware preset box without stretching."""
+    long_side, short_side = PRESET_BOXES[preset]
+    max_width, max_height = (short_side, long_side) if height > width else (long_side, short_side)
     factor = min(max_width / width, max_height / height)
     out_width = max(2, int(width * factor) // 2 * 2)
     out_height = max(2, int(height * factor) // 2 * 2)
     return out_width, out_height, factor
+
+
+def enhanced_output_size(width, height, preset):
+    """Fit the source inside the preset canvas without stretching portrait footage."""
+    return fit_preset_box(width, height, preset)
 
 
 def is_cancelled(job_id):
@@ -467,7 +513,7 @@ def run_ffmpeg(command, job_id, total_duration):
             text=True, encoding="utf-8", errors="replace", bufsize=1
         )
         active_processes[job_id] = process
-    timeout_seconds = max(180, total_duration / 1_000_000 * 2 + 120)
+    timeout_seconds = min(MAX_JOB_TIMEOUT_SECONDS, max(180, total_duration / 1_000_000 * 2 + 120))
     timed_out = threading.Event()
     def kill_if_timed_out():
         if process.poll() is None:
@@ -521,14 +567,17 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         info = video_info(source)
         if is_cancelled(job_id):
             raise JobCancelled()
-        video_filters = PRESETS[preset][1] if operation == "convert" else None
-        if operation == "convert" and CONVERSION_MEMORY_PROFILE:
-            width, height = info["width"], info["height"]
-            if max(width, height) > 4096 or width * height > 4096 * 2160:
-                raise JobError("This video exceeds the server's 4K input limit. Reduce the source resolution and try again.")
-            target_height = PRESET_BOXES[preset][1]
-            if width * target_height > 4096 * height:
-                video_filters = f"scale=4096:{target_height}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+        video_filters = None
+        if operation == "convert":
+            require_supported_conversion_size(info)
+            if info["width"] and info["height"]:
+                fit_w, fit_h, fit_factor = fit_preset_box(info["width"], info["height"], preset)
+                if fit_factor < 0.9999:
+                    video_filters = f"scale={fit_w}:{fit_h}"
+                elif info["width"] % 2 or info["height"] % 2:
+                    video_filters = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+            else:
+                video_filters = PRESETS[preset][1]
         enhancement_applied = False
         compression_settings = {"light": ("24", "veryfast"), "balanced": ("28", "veryfast"), "strong": ("32", "veryfast")}
         target_video_bitrate = None
@@ -610,15 +659,18 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 media_args = filter_args + audio_args
             encoder_attempts.append(("libx264", media_args + encoder_args + memory_args))
         else:
-            # When the requested height already matches, copying the compatible video
+            # When the requested preset canvas already matches, copying the compatible video
             # avoids both encoder work and another lossy compression pass.
+            long_side, short_side = PRESET_BOXES[preset]
             if (not enhancement_applied and info.get("copy_compatible_video")
-                    and info["height"] == PRESET_BOXES[preset][1] and info["width"] % 2 == 0):
+                    and min(info["width"], info["height"]) == short_side
+                    and max(info["width"], info["height"]) <= long_side
+                    and info["width"] % 2 == 0 and info["height"] % 2 == 0):
                 copy_audio_args = ["-c:a", "copy"] if info.get("copy_compatible_audio") else audio_args
                 encoder_attempts.append(("copy", copy_audio_args + ["-c:v", "copy"]))
             if os.name == "nt":
                 encoder_attempts.append(("h264_qsv", filter_args + audio_args + [
-                    "-c:v", "h264_qsv", "-global_quality", "20",
+                    "-c:v", "h264_qsv", "-pix_fmt", "nv12", "-global_quality", "20",
                 ]))
             encoder_attempts.append(("libx264", filter_args + audio_args + [
                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18",
@@ -878,8 +930,8 @@ def upload():
         return jsonify(error="Choose a valid operation."), 400
     if operation == "compress" and compression not in ("light", "balanced", "strong", "target"):
         return jsonify(error="Choose a valid compression profile."), 400
-    if operation == "compress" and compression == "target" and not (Decimal("0.03") <= target_size_mb <= 500):
-        return jsonify(error="Target size must be between 0.03 MB and 500 MB."), 400
+    if operation == "compress" and compression == "target" and not (Decimal("0.03") <= target_size_mb <= MAX_UPLOAD_MB):
+        return jsonify(error=f"Target size must be between 0.03 MB and {MAX_UPLOAD_MB} MB."), 400
     extension = Path(video.filename).suffix.lower()
     if extension not in ALLOWED:
         return jsonify(error="Only MP4, MOV and MKV files are supported."), 400
@@ -919,6 +971,12 @@ def upload():
         except JobError as error:
             original_source.unlink(missing_ok=True)
             return jsonify(error=str(error)), 422
+    else:
+        try:
+            require_supported_conversion_size(details)
+        except JobError as error:
+            original_source.unlink(missing_ok=True)
+            return jsonify(error=str(error)), 422
 
     if operation == "compress" and compression == "target":
         try:
@@ -932,13 +990,19 @@ def upload():
     presets_to_process = selected_presets if operation == "convert" else [preset]
     source_size = round(original_source.stat().st_size / (1024 * 1024), 2)
 
+    owner_hash = owner_key_hash(owner_key)
+
     # Reserve capacity and create every sibling job in one critical section. This prevents
     # simultaneous uploads (or a multi-quality upload near the limit) from overfilling the queue.
     with lock:
-        active_count = sum(1 for job in jobs.values() if job["status"] in ("Queued", "Processing"))
-        if active_count + len(presets_to_process) > MAX_ACTIVE_JOBS:
+        active_jobs = [job for job in jobs.values() if job["status"] in ("Queued", "Processing")]
+        if len(active_jobs) + len(presets_to_process) > MAX_ACTIVE_JOBS:
             original_source.unlink(missing_ok=True)
             return jsonify(error="The conversion queue does not have enough room for all selected outputs. Wait for jobs to finish or select fewer qualities."), 429
+        owner_active = sum(1 for job in active_jobs if hmac.compare_digest(job.get("owner_hash", ""), owner_hash))
+        if owner_active + len(presets_to_process) > MAX_OWNER_ACTIVE_JOBS:
+            original_source.unlink(missing_ok=True)
+            return jsonify(error=f"You can have at most {MAX_OWNER_ACTIVE_JOBS} active jobs at once. Wait for current jobs to finish or cancel one."), 429
 
         for selected_preset in presets_to_process:
             job_id = uuid.uuid4().hex[:10]
@@ -955,7 +1019,7 @@ def upload():
                 "input_width": details.get("width", 0), "input_height": details.get("height", 0),
                 "source_hdr": details.get("is_hdr", False),
                 "enhance_requested": enhance, "enhancement_applied": False,
-                "error": "", "output": "", "owner_hash": owner_key_hash(owner_key)
+                "error": "", "output": "", "owner_hash": owner_hash
             }
             created[job_id] = time.time()
             job_snapshots.append(job_snapshot_locked(jobs[job_id]))
@@ -1009,6 +1073,9 @@ def retry_job(job_id):
             return jsonify(error="The original upload is no longer available. Upload it again to retry."), 409
         if sum(job["status"] in ("Queued", "Processing") for job in jobs.values()) >= MAX_ACTIVE_JOBS:
             return jsonify(error="The conversion queue is full. Wait for a job to finish and retry again."), 429
+        owner_hash = owner_key_hash(owner_key)
+        if sum(1 for j in jobs.values() if j["status"] in ("Queued", "Processing") and hmac.compare_digest(j.get("owner_hash", ""), owner_hash)) >= MAX_OWNER_ACTIVE_JOBS:
+            return jsonify(error="You have reached your active job limit. Wait for current jobs to finish before retrying."), 429
         if not rate_allowed_locked(request.remote_addr or "unknown", now):
             return jsonify(error="Too many requests from this connection. Please wait before retrying."), 429
 
@@ -1087,6 +1154,15 @@ def delete_job(job_id):
     return jsonify(message="Video deleted successfully.", id=job_id)
 
 
+@app.post("/api/jobs/<job_id>/media-token")
+def issue_media_token(job_id):
+    job = owned_job(job_id, request.headers.get("X-Owner-Key", ""))
+    if not job or job["status"] != "Done":
+        return jsonify(error="This converted video is not ready."), 404
+    token, expires = create_media_token(job_id)
+    return jsonify(token=token, expires=expires)
+
+
 @app.get("/api/preview/<job_id>")
 def preview(job_id):
     return download(job_id, as_attachment=False)
@@ -1094,13 +1170,26 @@ def preview(job_id):
 
 @app.get("/api/download/<job_id>")
 def download(job_id, as_attachment=True):
-    job = owned_job(job_id, request.headers.get("X-Owner-Key", ""))
+    owner_key = request.headers.get("X-Owner-Key", "")
+    token = request.args.get("token", "")
+    job = owned_job(job_id, owner_key)
+    if not job and token and verify_media_token(job_id, token):
+        with lock:
+            record = jobs.get(job_id)
+            job = dict(record) if record else None
     if not job or job["status"] != "Done":
         return jsonify(error="This converted video is not ready."), 404
     path = CONVERTED / job["output"]
     if not path.exists():
         return jsonify(error="This converted video is no longer on the server. Please convert it again."), 404
-    return send_file(path, as_attachment=as_attachment)
+    base_name = Path(job.get("filename") or "video").stem or "video"
+    suffix = "compressed" if job.get("operation") == "compress" else (job.get("preset") or "converted")
+    return send_file(
+        path,
+        as_attachment=as_attachment,
+        download_name=f"{base_name}-{suffix}.mp4",
+        conditional=True,
+    )
 
 
 @app.errorhandler(413)

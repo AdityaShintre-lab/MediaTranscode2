@@ -11,6 +11,7 @@ from backend.app import (
     app, OWNER_KEY_MIN_LENGTH, jobs, created, lock, owner_key_hash,
     video_info, convert, source_refcounts, release_source_reference, validate_output,
     active_processes, run_ffmpeg, run_job, RetrySource, retry_sources, SERVE_FRONTEND, upload_attempts,
+    fit_preset_box,
 )
 
 
@@ -591,6 +592,81 @@ class MediaTranscodeAPITests(unittest.TestCase):
             },
         )
         self.assertEqual(response.status_code, 403)
+
+    def test_fit_preset_box_is_orientation_aware(self):
+        self.assertEqual(fit_preset_box(1080, 1920, "1080p")[:2], (1080, 1920))
+        self.assertEqual(fit_preset_box(1080, 1920, "720p")[:2], (720, 1280))
+        self.assertEqual(fit_preset_box(1920, 1080, "720p")[:2], (1280, 720))
+
+    def test_convert_rejects_excessive_input_resolution_before_queueing(self):
+        with patch("backend.app.CONVERSION_MEMORY_PROFILE", True), patch(
+            "backend.app.video_info", return_value={"duration": 5, "width": 7680, "height": 4320}
+        ), patch("backend.app.JOB_EXECUTOR.submit") as submit:
+            response = self.client.post("/api/upload", data={
+                "video": (io.BytesIO(b"fixture"), "8k.mp4"),
+                "owner_key": self.owner_key, "operation": "convert", "preset": "1080p",
+            })
+        self.assertEqual(response.status_code, 422)
+        submit.assert_not_called()
+
+    def test_per_owner_active_job_limit(self):
+        with patch("backend.app.MAX_OWNER_ACTIVE_JOBS", 1), patch(
+            "backend.app.video_info", return_value={"duration": 5, "width": 640, "height": 360, "resolution": "640 × 360"}
+        ), patch("backend.app.JOB_EXECUTOR.submit") as submit:
+            response = self.client.post("/api/upload", data={
+                "video": (io.BytesIO(b"fixture"), "multi.mp4"),
+                "owner_key": self.owner_key, "operation": "convert", "presets": "480p,720p",
+            })
+        self.assertEqual(response.status_code, 429)
+        submit.assert_not_called()
+
+    def test_media_token_authorizes_preview_and_download_without_owner_key_in_url(self):
+        job_id = "token-test-job"
+        headers = {"X-Owner-Key": self.owner_key}
+        job = {
+            "id": job_id,
+            "owner_hash": owner_key_hash(self.owner_key),
+            "status": "Done",
+            "filename": "demo.mov",
+            "operation": "convert",
+            "preset": "720p",
+            "output": "converted.mp4",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "converted.mp4").write_bytes(b"mp4-bytes")
+            with patch("backend.app.CONVERTED", folder), patch.dict(jobs, {job_id: job}):
+                other_resp = self.client.post(
+                    f"/api/jobs/{job_id}/media-token",
+                    headers={"X-Owner-Key": "b" * OWNER_KEY_MIN_LENGTH},
+                )
+                self.assertEqual(other_resp.status_code, 404)
+
+                token_resp = self.client.post(f"/api/jobs/{job_id}/media-token", headers=headers)
+                self.assertEqual(token_resp.status_code, 200)
+                token = token_resp.json["token"]
+
+                with self.client.get(f"/api/preview/{job_id}", query_string={"token": token}) as preview:
+                    self.assertEqual(preview.status_code, 200)
+                    self.assertEqual(preview.data, b"mp4-bytes")
+
+                with self.client.get(f"/api/download/{job_id}", query_string={"token": token}) as download:
+                    self.assertEqual(download.status_code, 200)
+                    self.assertIn("demo-720p.mp4", download.headers["Content-Disposition"])
+
+                with self.client.get(f"/api/preview/{job_id}", query_string={"token": "0.bad"}) as bad:
+                    self.assertEqual(bad.status_code, 404)
+
+                with self.client.get(f"/api/preview/{job_id}", query_string={"owner_key": self.owner_key}) as owner_url:
+                    self.assertEqual(owner_url.status_code, 404)
+
+    def test_video_info_handles_string_level(self):
+        fake_result = type("Result", (), {
+            "stdout": '{"streams":[{"codec_type":"video","codec_name":"h264","codec_tag_string":"avc1","profile":"High","pix_fmt":"yuv420p","field_order":"progressive","level":"41","width":1280,"height":720}],"format":{"duration":"2"}}'
+        })()
+        with patch("backend.app.subprocess.run", return_value=fake_result):
+            details = video_info("sample.mp4")
+        self.assertTrue(details["copy_compatible_video"])
 
 
 if __name__ == "__main__":

@@ -18,10 +18,12 @@ CHALLENGE_TTL = 300
 
 def register_auth(app):
     client_id = os.environ.get("GOOGLE_SIGN_IN_CLIENT_ID", "").strip()
-    origin = os.environ.get("AUTH_ORIGIN", "https://mediatranscode.vercel.app").rstrip("/")
+    raw_origins = os.environ.get("AUTH_ORIGIN", "https://mediatranscode.vercel.app")
+    allowed_origins = [o.strip().rstrip("/") for o in raw_origins.split(",") if o.strip()] or ["https://mediatranscode.vercel.app"]
+    origin = allowed_origins[0]
     secret = os.environ.get("AUTH_SESSION_SECRET", "")
     enabled = bool(client_id and len(secret) >= 32)
-    secure = origin.startswith("https://")
+    secure = all(o.startswith("https://") for o in allowed_origins)
 
     if enabled:
         app.config.update(
@@ -35,10 +37,14 @@ def register_auth(app):
             SESSION_REFRESH_EACH_REQUEST=False,
         )
 
+    def request_origin():
+        req_origin = (request.headers.get("Origin") or "").rstrip("/")
+        return req_origin if req_origin in allowed_origins else None
+
     def login_request_error():
         if not enabled:
             return jsonify(error="Sign-in is not available."), 503
-        if request.headers.get("Origin") != origin:
+        if not request_origin():
             return jsonify(error="Open the MediaTranscode website to sign in."), 403
         return None
 
@@ -47,7 +53,8 @@ def register_auth(app):
         if not enabled:
             return jsonify(enabled=False, profile=None)
         user = session.get("profile")
-        return jsonify(enabled=True, origin=origin, profile={"name": user["name"]} if user else None)
+        req_origin = request_origin() or origin
+        return jsonify(enabled=True, origin=req_origin, origins=allowed_origins, profile={"name": user["name"]} if user else None)
 
     @app.post("/api/auth/challenge")
     def profile_challenge():

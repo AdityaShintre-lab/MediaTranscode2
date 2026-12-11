@@ -60,6 +60,8 @@ button,input,select{font:inherit;color:inherit}
 .page-title{font:300 34px/1.1 var(--display);letter-spacing:-.02em;margin:6px 0 0}
 .top-actions{display:flex;align-items:center;gap:10px;font-size:14px;color:var(--haze);white-space:nowrap}
 .online-dot{width:7px;height:7px;border-radius:50%;background:var(--good);box-shadow:0 0 12px var(--good)}
+.online-dot.warn{background:var(--ember);box-shadow:0 0 12px var(--ember)}
+.online-dot.off{background:var(--bad);box-shadow:0 0 12px var(--bad)}
 
 .page{display:none}.active-page{display:block;animation:settle .6s var(--ease)}
 @keyframes settle{from{opacity:0;transform:perspective(1200px) translate3d(0,14px,-80px)}to{opacity:1;transform:none}}
@@ -133,6 +135,7 @@ select option{background:var(--panel)}
 .queue-right{text-align:right;min-width:100px;font-variant-numeric:tabular-nums}.queue-right b{font:500 19px var(--text)}.queue-right p{margin:4px 0 0}
 .preset-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
 .preset-card{padding:26px;overflow:hidden}
+.preset-card[data-pick-preset]{cursor:pointer}
 .preset-card.featured{border-color:#f0c78366;background:radial-gradient(ellipse 90% 70% at 20% 0,#f0c7831f,transparent 70%),#0a0e24db}
 .preset-orb{display:block;width:78px;height:78px;transform-origin:0 50%;border-radius:50%;background:radial-gradient(circle,#fff8e8 0,var(--ember) 18%,#a06bff88 42%,transparent 70%)}
 .orb-mid{scale:.72}.orb-small{scale:.48}

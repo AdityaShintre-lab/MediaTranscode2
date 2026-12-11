@@ -22,7 +22,7 @@ Keep the server running. To make a two-second sample clip, run this in a second 
 ffmpeg -f lavfi -i 'testsrc2=size=1920x1080:rate=24' -t 2 -c:v libx264 -pix_fmt yuv420p sample-input.mp4
 ```
 
-1. Open [the local app](http://127.0.0.1:8000) and click **Skip intro**.
+1. Open [the local app](http://127.0.0.1:8000) (append `?intro=1` or click **Play cinematic intro** to view the scroll story first).
 2. Open **Upload Clip**, choose `sample-input.mp4`, leave **720p** selected, and click **Start conversion**.
 3. When the job is **Done**, click **Download MP4** in **Video Library**. The result is a two-second, 1280 × 720 MP4.
 
@@ -41,7 +41,7 @@ ffmpeg -f lavfi -i 'testsrc2=size=1920x1080:rate=24' -t 2 -c:v libx264 -pix_fmt 
 
 ## The scroll story
 
-The page opens on a wall of ivory and obsidian slabs that is played like a phrase, then parts onto a single star. From there scrolling drives everything: the star swells, explodes, its debris scatters and settles into a galaxy, and the camera dives into it and arrives at the workspace.
+The workspace opens directly by default for fast access; add `?intro=1` (or click **Play cinematic intro** in the sidebar) to launch the scroll story: a wall of ivory and obsidian slabs is played like a phrase, then parts onto a single star. From there scrolling drives everything: the star swells, explodes, its debris scatters and settles into a galaxy, and the camera dives into it and arrives at the workspace.
 
 - **Film:** `frontend/media/cosmos-1080.mp4` (phones get `cosmos-720.mp4`). Scrolling sets its `currentTime`; the browser streams it directly instead of buffering the entire file into a Blob. It is an original render.
 - **Lettering:** every line is assembled from particles that share the page's 3D perspective, on the same clock as the film.
@@ -72,8 +72,6 @@ node encode.mjs
 ```
 
 `node render.mjs --stills 0,6.2,8.4,19 --w 960` renders single moments to check a change first. Needs Google Chrome or Microsoft Edge, which it finds on its own; set `CHROME` to the browser's path if it doesn't. On Windows, run these in PowerShell the same way.
-
-The earlier film-frame flight (`frontend/frames/`, `tools/make_frames.py`) is kept in the repository but the page no longer loads it.
 
 ## Run the tests
 

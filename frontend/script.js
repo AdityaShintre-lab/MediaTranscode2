@@ -20,7 +20,14 @@ function getOwnerKey() {
   return key;
 }
 const ownerKey = getOwnerKey();
+const deletedJobs = new Set();
 let activeUpload = null;
+let lastRenderDigest = "";
+const ALLOWED_EXTENSIONS = new Set([".mp4", ".mov", ".mkv"]);
+const hasAllowedExtension = (filename) => {
+  const match = String(filename || "").toLowerCase().match(/\.[^.]+$/);
+  return Boolean(match && ALLOWED_EXTENSIONS.has(match[0]));
+};
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
 const icon = (name, cls = "ico") => `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 
@@ -108,6 +115,25 @@ function toast(message) {
   toastTimer = setTimeout(() => $("toast").classList.remove("show"), 2600);
 }
 
+async function checkHealth() {
+  const dot = $("health-dot"), text = $("health-text");
+  if (!dot || !text) return;
+  try {
+    const data = await apiJson("/api/health");
+    if (data.ffmpeg && data.ffprobe) {
+      dot.className = "online-dot";
+      text.textContent = "System ready";
+    } else {
+      dot.className = "online-dot warn";
+      text.textContent = "FFmpeg unavailable";
+    }
+  } catch {
+    dot.className = "online-dot off";
+    text.textContent = "Server offline or waking";
+  }
+}
+checkHealth();
+
 function readableSize(mb) {
   return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb.toFixed(1)} MB`;
 }
@@ -125,7 +151,7 @@ function outputActions(job, downloadLabel) {
     '<a class="job-link" href="#" data-download-job="' + id + '">' + downloadLabel + '</a></span>';
 }
 
-function renderJobs() {
+function renderJobs(force = false) {
   const list = [...jobs.values()].reverse();
   $("queue-count").textContent = list.filter(job => job.status === "Queued" || job.status === "Processing").length;
   $("clip-total").textContent = `${list.length} ${list.length === 1 ? "clip" : "clips"}`;
@@ -134,6 +160,29 @@ function renderJobs() {
   const visible = list.filter(job =>
     (filter === "All" || job.status === filter) && job.filename.toLowerCase().includes(search)
   );
+  const digest = JSON.stringify({
+    filter, search, pending: [...retryPending],
+    list: list.map(j => [j.id, j.status, j.progress, j.output_size, j.size_change_percent, j.error, j.notice, j.enhancement_applied, j.retry_until]),
+  });
+  if (!force && digest === lastRenderDigest) return;
+  lastRenderDigest = digest;
+
+  const focused = document.activeElement?.dataset;
+  const focusSel = focused?.reviewJob ? `[data-review-job="${CSS.escape(focused.reviewJob)}"]`
+    : focused?.downloadJob ? `[data-download-job="${CSS.escape(focused.downloadJob)}"]`
+    : focused?.cancelJob ? `[data-cancel-job="${CSS.escape(focused.cancelJob)}"]`
+    : focused?.deleteJob ? `[data-delete-job="${CSS.escape(focused.deleteJob)}"]`
+    : focused?.retryJob ? `[data-retry-job="${CSS.escape(focused.retryJob)}"]`
+    : null;
+  const focusScope = document.activeElement?.closest("#video-grid, #queue-list")?.id;
+
+  const modeLabel = (job) => {
+    if (job.operation === "compress") return "Compression · " + (job.compression || "Balanced");
+    return job.preset + (job.enhancement_applied ? " · Enhanced" : "");
+  };
+  const enhanceNote = (job) => (job.status === "Done" && job.enhance_requested && !job.enhancement_applied)
+    ? '<p class="job-notice">Enhancement skipped because the source was not upscaled.</p>'
+    : "";
 
   $("video-grid").innerHTML = visible.length ? visible.map(job => `
     <article class="video-card">
@@ -142,21 +191,55 @@ function renderJobs() {
       <div class="video-meta">${readableSize(job.size)} · ${esc(job.resolution || "Video")}</div>
       <div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div>
       <span class="status ${esc(job.status)}">${esc(job.status)}</span>
-      <span class="video-meta"> · ${esc(job.operation === "compress" ? "Compression · " + (job.compression || "Balanced") : job.preset)}</span>
+      <span class="video-meta"> · ${esc(modeLabel(job))}</span>
       ${job.status === "Done" ? `<p>${outputActions(job, "Download MP4")}</p><p class="video-meta">Output: ${readableSize(job.output_size || 0)} · ${job.size_change_percent >= 0 ? (job.size_change_percent + "% smaller") : (Math.abs(job.size_change_percent) + "% larger")}</p>` : ""}
       ${job.status === "Processing" || job.status === "Queued" ? `<button class="delete-video" type="button" data-cancel-job="${esc(job.id)}">Cancel</button>` : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete video</button>`}
       ${retryAction(job)}
       ${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}
       ${job.notice ? `<p class="job-notice">${esc(job.notice)}</p>` : ""}
+      ${enhanceNote(job)}
     </article>`).join("") : list.length
     ? `<div class="empty-state">${icon("library", "empty-icon")}<h3>No clips found</h3><p>Try another search or upload a new video.</p><button class="primary" data-go="upload">Upload a clip</button></div>`
     : `<div class="empty-state">${icon("library", "empty-icon")}<h3>Your library is waiting</h3><p>Upload a video to start your first conversion.</p><button class="primary" data-go="upload">Upload a clip</button></div>`;
 
   $("queue-list").innerHTML = list.length ? list.map(job => `
     <article class="queue-card">
-      <div class="queue-icon">${icon("play")}</div><div class="queue-info"><h4>${esc(job.filename)}</h4><p>${esc(job.operation === "compress" ? "Compress · " + (job.compression || "Balanced") : job.preset + " MP4")} · ${readableSize(job.size)}</p><div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div><span class="status ${esc(job.status)}">${esc(job.status)}</span>${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}${job.notice ? `<p class="job-notice">${esc(job.notice)}</p>` : ""}</div>
+      <div class="queue-icon">${icon("play")}</div><div class="queue-info"><h4>${esc(job.filename)}</h4><p>${esc(job.operation === "compress" ? "Compress · " + (job.compression || "Balanced") : job.preset + " MP4" + (job.enhancement_applied ? " · Enhanced" : ""))} · ${readableSize(job.size)}</p><div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div><span class="status ${esc(job.status)}">${esc(job.status)}</span>${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}${job.notice ? `<p class="job-notice">${esc(job.notice)}</p>` : ""}${enhanceNote(job)}</div>
       <div class="queue-right"><b>${job.progress}%</b>${retryAction(job)}${job.status === "Done" ? outputActions(job, "Download") : ""}${job.status === "Processing" || job.status === "Queued" ? `<button class="delete-video" type="button" data-cancel-job="${esc(job.id)}">Cancel</button>` : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete</button>`}</div>
     </article>`).join("") : `<div class="empty-state compact">${icon("clock", "empty-icon")}<h3>No active conversions</h3><p>When you upload a clip, its progress will appear here.</p><button class="primary" data-go="upload">Upload a clip</button></div>`;
+
+  if (focusSel && focusScope) {
+    $(focusScope)?.querySelector(focusSel)?.focus({ preventScroll: true });
+  }
+}
+
+async function getMediaToken(id, signal) {
+  const response = await fetch(apiUrl("/api/jobs/" + encodeURIComponent(id) + "/media-token"), {
+    method: "POST",
+    headers: {"X-Owner-Key": ownerKey},
+    signal,
+  });
+  if (!response.ok) {
+    let message = "Could not authorize video access.";
+    try { message = (await response.json()).error || message; } catch {}
+    throw new Error(message);
+  }
+  return (await response.json()).token;
+}
+
+function outputFilename(job) {
+  const baseName = job?.filename?.replace(/\.[^.]+$/, "") || "video";
+  const suffix = job?.operation === "compress" ? "compressed" : job?.preset || "converted";
+  return baseName + "-" + suffix + ".mp4";
+}
+
+function triggerDownloadUrl(url, job) {
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = outputFilename(job);
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
 }
 
 async function fetchOutput(id, action, signal) {
@@ -175,14 +258,7 @@ async function fetchOutput(id, action, signal) {
 
 function saveOutput(blob, job) {
   const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  const baseName = job?.filename?.replace(/\.[^.]+$/, "") || "video";
-  const suffix = job?.operation === "compress" ? "compressed" : job?.preset || "converted";
-  anchor.href = url;
-  anchor.download = baseName + "-" + suffix + ".mp4";
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
+  triggerDownloadUrl(url, job);
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
@@ -213,11 +289,18 @@ async function reviewOutput(job) {
   reviewDownload.disabled = true;
   reviewDialog.showModal();
   try {
-    const blob = await fetchOutput(job.id, "preview", review.controller.signal);
-    if (review !== activeReview || !reviewDialog.open) return;
-    review.blob = blob;
-    review.url = URL.createObjectURL(blob);
-    reviewVideo.src = review.url;
+    if (browserOutputs.has(job.id)) {
+      const blob = browserOutputs.get(job.id);
+      if (review !== activeReview || !reviewDialog.open) return;
+      review.blob = blob;
+      review.url = URL.createObjectURL(blob);
+      reviewVideo.src = review.url;
+    } else {
+      const token = await getMediaToken(job.id, review.controller.signal);
+      if (review !== activeReview || !reviewDialog.open) return;
+      review.token = token;
+      reviewVideo.src = apiUrl("/api/preview/" + encodeURIComponent(job.id) + "?token=" + encodeURIComponent(token));
+    }
     reviewVideo.hidden = false;
     reviewDownload.disabled = false;
   } catch (error) {
@@ -226,10 +309,10 @@ async function reviewOutput(job) {
 }
 
 reviewVideo.addEventListener("loadedmetadata", () => {
-  if (activeReview?.url) reviewStatus.textContent = "";
+  if (activeReview) reviewStatus.textContent = "";
 });
 reviewVideo.addEventListener("error", () => {
-  if (activeReview?.url) {
+  if (activeReview) {
     reviewVideo.hidden = true;
     reviewStatus.textContent = "This browser could not play the preview. You can still download the MP4.";
   }
@@ -238,7 +321,14 @@ reviewDialog.addEventListener("close", () => {
   if (!reviewDialog.open) clearReview();
 });
 reviewDownload.addEventListener("click", () => {
-  if (activeReview?.blob) saveOutput(activeReview.blob, activeReview.job);
+  if (!activeReview?.job) return;
+  if (activeReview.blob) {
+    saveOutput(activeReview.blob, activeReview.job);
+    return;
+  }
+  if (activeReview.token) {
+    triggerDownloadUrl(apiUrl("/api/download/" + encodeURIComponent(activeReview.job.id) + "?token=" + encodeURIComponent(activeReview.token)), activeReview.job);
+  }
 });
 
 // Job actions are delegated because library and queue cards are re-rendered.
@@ -255,8 +345,12 @@ document.addEventListener("click", async event => {
     const id = downloadLink.dataset.downloadJob;
     downloadLink.textContent = "Preparing download...";
     try {
-      const blob = await fetchOutput(id, "download");
-      saveOutput(blob, jobs.get(id));
+      if (browserOutputs.has(id)) {
+        saveOutput(browserOutputs.get(id), jobs.get(id));
+      } else {
+        const token = await getMediaToken(id);
+        triggerDownloadUrl(apiUrl("/api/download/" + encodeURIComponent(id) + "?token=" + encodeURIComponent(token)), jobs.get(id));
+      }
     } catch (error) { toast(error.message); }
     finally { downloadLink.textContent = label; }
     return;
@@ -314,16 +408,37 @@ document.addEventListener("click", async event => {
     if (job.onDevice) {
       browserOutputs.delete(jobId);
     } else {
+      deletedJobs.add(jobId);
       await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, {method: "DELETE", headers: {"X-Owner-Key": ownerKey}});
     }
     jobs.delete(jobId);
-    renderJobs();
+    renderJobs(true);
     toast("Video and its files were deleted.");
   } catch (error) {
+    deletedJobs.delete(jobId);
     button.disabled = false;
     button.textContent = "Delete";
     toast(error.message);
   }
+});
+
+function pickPreset(preset) {
+  operationSelect.value = "convert";
+  document.querySelectorAll('input[name="quality"]').forEach(input => {
+    input.checked = input.value === preset;
+  });
+  updateOperationControls();
+  showPage("upload");
+  toast(`${preset} preset selected.`);
+}
+document.addEventListener("click", event => {
+  const card = event.target.closest("[data-pick-preset]");
+  if (card) pickPreset(card.dataset.pickPreset);
+});
+document.addEventListener("keydown", event => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  const card = event.target.closest("[data-pick-preset]");
+  if (card) { event.preventDefault(); pickPreset(card.dataset.pickPreset); }
 });
 
 $("search").addEventListener("input", renderJobs);
@@ -371,8 +486,9 @@ function encodeInBrowser(file, options, onProgress) {
       callback(value);
     }
     const slow = () => finish(reject, new Error("Browser conversion took too long."));
-    const timeout = setTimeout(slow, 120000);
-    idleTimer = setTimeout(slow, 20000);
+    const totalMs = options.codec === "av1" ? 600000 : 300000;
+    const timeout = setTimeout(slow, totalMs);
+    idleTimer = setTimeout(slow, 60000);
     activeUpload = {abort: () => finish(reject, new DOMException("Conversion cancelled.", "AbortError"))};
     worker.onerror = () => finish(reject, new Error("Browser conversion failed."));
     worker.onmessage = ({data}) => {
@@ -380,7 +496,7 @@ function encodeInBrowser(file, options, onProgress) {
       else if (data.buffer) finish(resolve, data);
       else {
         clearTimeout(idleTimer);
-        idleTimer = setTimeout(slow, 20000);
+        idleTimer = setTimeout(slow, 60000);
         onProgress(data.progress);
       }
     };
@@ -399,6 +515,7 @@ $("upload-form").addEventListener("submit", async event => {
   if ($("upload-button").disabled) return;
   const file = fileInput.files[0];
   if (!file) return $("form-message").textContent = "Please choose a video file.";
+  if (!hasAllowedExtension(file.name)) return $("form-message").textContent = "Only MP4, MOV and MKV files are supported.";
   if (file.size > 750 * 1024 * 1024) return $("form-message").textContent = "This file is larger than 750 MB.";
   const operation = $("operation").value;
   const compression = compressionSelect.value;
@@ -411,18 +528,28 @@ $("upload-form").addEventListener("submit", async event => {
   }
   const sizeTarget = operation === "compress" && compression === "target";
   const targetMb = Number($("target-size-mb").value);
-  if (sizeTarget && (!Number.isFinite(targetMb) || targetMb < 0.03 || targetMb > 500)) {
-    $("form-message").textContent = "Enter a target from 0.03 MB to 500 MB.";
+  if (sizeTarget && (!Number.isFinite(targetMb) || targetMb < 0.03 || targetMb > 750)) {
+    $("form-message").textContent = "Enter a target from 0.03 MB to 750 MB.";
     return;
   }
-  const browserEligible = window.isSecureContext && typeof Worker === "function" &&
-    typeof VideoEncoder === "function" && typeof VideoDecoder === "function" &&
-    /\.(mp4|mov|mkv)$/i.test(file.name) && file.size <= 100 * 1024 * 1024 &&
-    (sizeTarget || (operation === "convert" && qualities.length === 1 && !enhance));
-  if (encoder === "av1" && (!browserEligible ||
-      !document.createElement("video").canPlayType('video/mp4; codecs="av01.0.08M.08"'))) {
-    $("form-message").textContent = "AV1 requires browser support and one output resolution or a target file size. Try H.264 for other videos.";
-    return;
+  const browserShapeOk = sizeTarget || (operation === "convert" && qualities.length === 1 && !enhance);
+  const browserSizeOk = file.size <= 100 * 1024 * 1024;
+  const browserCodecReady = window.isSecureContext && typeof Worker === "function" &&
+    typeof VideoEncoder === "function" && typeof VideoDecoder === "function";
+  const browserEligible = browserCodecReady && hasAllowedExtension(file.name) && browserSizeOk && browserShapeOk;
+  if (encoder === "av1") {
+    if (!browserCodecReady || !document.createElement("video").canPlayType('video/mp4; codecs="av01.0.08M.08"')) {
+      $("form-message").textContent = "This browser does not support in-browser AV1 encoding and playback. Try H.264 instead.";
+      return;
+    }
+    if (!browserSizeOk) {
+      $("form-message").textContent = "Browser AV1 export supports files up to 100 MB. Try H.264 for larger videos.";
+      return;
+    }
+    if (!browserShapeOk) {
+      $("form-message").textContent = "Browser AV1 export supports a single output resolution or a target file size. Try H.264 for other modes.";
+      return;
+    }
   }
   $("upload-button").disabled = true;
   $("cancel-upload").hidden = false;
@@ -456,14 +583,15 @@ $("upload-form").addEventListener("submit", async event => {
         const blob = new Blob([output.buffer], {type: "video/mp4"});
         const id = "browser-" + crypto.randomUUID();
         browserOutputs.set(id, blob);
+        const mbUnit = sizeTarget ? 1000000 : 1048576;
         jobs.set(id, {
           id, onDevice: true, filename: file.name, operation, compression, preset: qualities[0],
-          status: "Done", progress: 100, size: file.size / 1048576,
-          output_size: blob.size / 1048576, resolution: `${output.width} × ${output.height}`,
+          status: "Done", progress: 100, size: file.size / mbUnit,
+          output_size: blob.size / mbUnit, resolution: `${output.width} × ${output.height}`,
           size_change_percent: Math.round((1 - blob.size / file.size) * 1000) / 10,
           notice: `${encoder === "av1" ? "AV1" : "H.264"} · Converted on this device. Download before closing or refreshing this tab.`,
         });
-        renderJobs();
+        renderJobs(true);
         resetUploadForm();
         $("form-message").textContent = "Conversion complete.";
         toast("Your video is ready to review.");
@@ -479,7 +607,7 @@ $("upload-form").addEventListener("submit", async event => {
     $("upload-button").textContent = "Uploading...";
     $("upload-progress").value = 0;
     const uploadLabel = encoder === "auto" && browserEligible
-      ? "Browser conversion unavailable. Uploading to the server"
+      ? (remaining <= 0 ? "Browser workspace (128 MB) full. Uploading to the server" : "Browser conversion unavailable. Uploading to the server")
       : "Uploading to the server";
     $("form-message").textContent = uploadLabel + "...";
     const result = await uploadJson("/api/upload", form, (loaded, total) => {
@@ -529,7 +657,7 @@ async function pollJobs() {
       }
     });
     latest.forEach(job => {
-      if ((jobs.get(job.id)?.localAdded ?? 0) <= started) jobs.set(job.id, job);
+      if (!deletedJobs.has(job.id) && (jobs.get(job.id)?.localAdded ?? 0) <= started) jobs.set(job.id, job);
     });
     renderJobs();
     if (hasActiveJobs()) {
