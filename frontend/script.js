@@ -110,6 +110,13 @@ const retryAction = job => retryable(job)
   ? `<button class="job-link" type="button" data-retry-job="${esc(job.id)}"${retryPending.has(job.id) ? " disabled" : ""}>Retry</button>`
   : "";
 
+function outputActions(job, downloadLabel) {
+  const id = esc(job.id);
+  return '<span class="job-actions">' +
+    '<button class="job-link review-action" type="button" data-review-job="' + id + '">Review</button>' +
+    '<a class="job-link" href="#" data-download-job="' + id + '">' + downloadLabel + '</a></span>';
+}
+
 function renderJobs() {
   const list = [...jobs.values()].reverse();
   $("queue-count").textContent = list.filter(job => job.status === "Queued" || job.status === "Processing").length;
@@ -128,7 +135,7 @@ function renderJobs() {
       <div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div>
       <span class="status ${esc(job.status)}">${esc(job.status)}</span>
       <span class="video-meta"> · ${esc(job.operation === "compress" ? "Compression · " + (job.compression || "Balanced") : job.preset)}</span>
-      ${job.status === "Done" ? `<p><a class="job-link" href="#" data-download-job="${esc(job.id)}">Download MP4</a></p><p class="video-meta">Output: ${readableSize(job.output_size || 0)} · ${job.size_change_percent >= 0 ? (job.size_change_percent + "% smaller") : (Math.abs(job.size_change_percent) + "% larger")}</p>` : ""}
+      ${job.status === "Done" ? `<p>${outputActions(job, "Download MP4")}</p><p class="video-meta">Output: ${readableSize(job.output_size || 0)} · ${job.size_change_percent >= 0 ? (job.size_change_percent + "% smaller") : (Math.abs(job.size_change_percent) + "% larger")}</p>` : ""}
       ${job.status === "Processing" || job.status === "Queued" ? `<button class="delete-video" type="button" data-cancel-job="${esc(job.id)}">Cancel</button>` : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete video</button>`}
       ${retryAction(job)}
       ${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}
@@ -140,36 +147,109 @@ function renderJobs() {
   $("queue-list").innerHTML = list.length ? list.map(job => `
     <article class="queue-card">
       <div class="queue-icon">${icon("play")}</div><div class="queue-info"><h4>${esc(job.filename)}</h4><p>${esc(job.operation === "compress" ? "Compress · " + (job.compression || "Balanced") : job.preset + " MP4")} · ${readableSize(job.size)}</p><div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div><span class="status ${esc(job.status)}">${esc(job.status)}</span>${job.error ? `<p class="job-error">${esc(job.error)}</p>` : ""}${job.notice ? `<p class="job-notice">${esc(job.notice)}</p>` : ""}</div>
-      <div class="queue-right"><b>${job.progress}%</b>${retryAction(job)}<p>${job.status === "Done" ? `<a class="job-link" href="#" data-download-job="${esc(job.id)}">Download</a>` : ""}</p>${job.status === "Processing" || job.status === "Queued" ? `<button class="delete-video" type="button" data-cancel-job="${esc(job.id)}">Cancel</button>` : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete</button>`}</div>
+      <div class="queue-right"><b>${job.progress}%</b>${retryAction(job)}${job.status === "Done" ? outputActions(job, "Download") : ""}${job.status === "Processing" || job.status === "Queued" ? `<button class="delete-video" type="button" data-cancel-job="${esc(job.id)}">Cancel</button>` : `<button class="delete-video" type="button" data-delete-job="${esc(job.id)}">Delete</button>`}</div>
     </article>`).join("") : `<div class="empty-state compact">${icon("clock", "empty-icon")}<h3>No active conversions</h3><p>When you upload a clip, its progress will appear here.</p><button class="primary" data-go="upload">Upload a clip</button></div>`;
 }
 
+async function fetchOutput(id, action, signal) {
+  const response = await fetch(apiUrl("/api/" + action + "/" + encodeURIComponent(id)), {
+    headers: {"X-Owner-Key": ownerKey},
+    signal,
+  });
+  if (!response.ok) {
+    let message = action === "preview" ? "Could not load the video for review." : "Download failed.";
+    try { message = (await response.json()).error || message; } catch {}
+    throw new Error(message);
+  }
+  return response.blob();
+}
+
+function saveOutput(blob, job) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  const baseName = job?.filename?.replace(/\.[^.]+$/, "") || "video";
+  const suffix = job?.operation === "compress" ? "compressed" : job?.preset || "converted";
+  anchor.href = url;
+  anchor.download = baseName + "-" + suffix + ".mp4";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const reviewDialog = $("review-dialog");
+const reviewVideo = $("review-video");
+const reviewStatus = $("review-status");
+const reviewDownload = $("review-download");
+let activeReview;
+
+function clearReview() {
+  if (!activeReview) return;
+  activeReview.controller.abort();
+  reviewVideo.pause();
+  reviewVideo.removeAttribute("src");
+  reviewVideo.load();
+  reviewVideo.hidden = true;
+  if (activeReview.url) URL.revokeObjectURL(activeReview.url);
+  activeReview = undefined;
+}
+
+async function reviewOutput(job) {
+  if (job?.status !== "Done" || reviewDialog.open) return;
+  clearReview();
+  const review = {job, controller: new AbortController()};
+  activeReview = review;
+  $("review-details").textContent = job.filename;
+  reviewStatus.textContent = "Loading the converted video…";
+  reviewDownload.disabled = true;
+  reviewDialog.showModal();
+  try {
+    const blob = await fetchOutput(job.id, "preview", review.controller.signal);
+    if (review !== activeReview || !reviewDialog.open) return;
+    review.blob = blob;
+    review.url = URL.createObjectURL(blob);
+    reviewVideo.src = review.url;
+    reviewVideo.hidden = false;
+    reviewDownload.disabled = false;
+  } catch (error) {
+    if (review === activeReview && reviewDialog.open) reviewStatus.textContent = error.message;
+  }
+}
+
+reviewVideo.addEventListener("loadedmetadata", () => {
+  if (activeReview?.url) reviewStatus.textContent = "";
+});
+reviewVideo.addEventListener("error", () => {
+  if (activeReview?.url) {
+    reviewVideo.hidden = true;
+    reviewStatus.textContent = "This browser could not play the preview. You can still download the MP4.";
+  }
+});
+reviewDialog.addEventListener("close", () => {
+  if (!reviewDialog.open) clearReview();
+});
+reviewDownload.addEventListener("click", () => {
+  if (activeReview?.blob) saveOutput(activeReview.blob, activeReview.job);
+});
+
 // Job actions are delegated because library and queue cards are re-rendered.
 document.addEventListener("click", async event => {
+  const reviewButton = event.target.closest("[data-review-job]");
+  if (reviewButton) {
+    await reviewOutput(jobs.get(reviewButton.dataset.reviewJob));
+    return;
+  }
   const downloadLink = event.target.closest("[data-download-job]");
   if (downloadLink) {
     event.preventDefault();
+    const label = downloadLink.textContent;
     const id = downloadLink.dataset.downloadJob;
     downloadLink.textContent = "Preparing download...";
     try {
-      const response = await fetch(apiUrl("/api/download/" + encodeURIComponent(id)), {headers: {"X-Owner-Key": ownerKey}});
-      if (!response.ok) {
-        let message = "Download failed.";
-        try { message = (await response.json()).error || message; } catch {}
-        throw new Error(message);
-      }
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      const job = jobs.get(id);
-      const baseName = job?.filename?.replace(/\.[^.]+$/, "") || "video";
-      const suffix = job?.operation === "compress" ? "compressed" : job?.preset || "converted";
-      a.download = baseName + "-" + suffix + ".mp4";
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const blob = await fetchOutput(id, "download");
+      saveOutput(blob, jobs.get(id));
     } catch (error) { toast(error.message); }
-    finally { downloadLink.textContent = "Download MP4"; }
+    finally { downloadLink.textContent = label; }
     return;
   }
   const retryButton = event.target.closest("[data-retry-job]");

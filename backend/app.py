@@ -973,15 +973,20 @@ def delete_job(job_id):
     return jsonify(message="Video deleted successfully.", id=job_id)
 
 
+@app.get("/api/preview/<job_id>")
+def preview(job_id):
+    return download(job_id, as_attachment=False)
+
+
 @app.get("/api/download/<job_id>")
-def download(job_id):
+def download(job_id, as_attachment=True):
     job = owned_job(job_id, request.headers.get("X-Owner-Key", ""))
     if not job or job["status"] != "Done":
         return jsonify(error="This converted video is not ready."), 404
     path = CONVERTED / job["output"]
     if not path.exists():
         return jsonify(error="This converted video is no longer on the server. Please convert it again."), 404
-    return send_file(path, as_attachment=True)
+    return send_file(path, as_attachment=as_attachment)
 
 
 @app.errorhandler(413)
