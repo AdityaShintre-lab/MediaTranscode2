@@ -555,7 +555,8 @@ $("upload-form").addEventListener("submit", async event => {
     $("form-message").textContent = "Enter a target from 0.03 MB to 750 MB.";
     return;
   }
-  const browserShapeOk = sizeTarget || (operation === "convert" && !enhance &&
+  const presetCompression = operation === "compress" && ["light", "balanced", "strong"].includes(compression);
+  const browserShapeOk = presetCompression || sizeTarget || (operation === "convert" && !enhance &&
     (encoder !== "av1" || qualities.length === 1));
   const browserSizeOk = file.size <= 100 * 1024 * 1024;
   const browserCodecReady = window.isSecureContext && typeof Worker === "function" &&
@@ -589,7 +590,7 @@ $("upload-form").addEventListener("submit", async event => {
   form.append("enhance", $("enhance-sharpness").checked ? "true" : "false");
   try {
     let remaining = MAX_BROWSER_BYTES - [...browserOutputs.values()].reduce((sum, blob) => sum + blob.size, 0);
-    const requested = sizeTarget ? [qualities[0]] : qualities;
+    const requested = operation === "compress" ? [qualities[0] || "720p"] : qualities;
     const pending = [];
     if (encoder !== "server" && browserEligible) {
       const codec = encoder === "av1" ? "av1" : "avc";
@@ -605,7 +606,7 @@ $("upload-form").addEventListener("submit", async event => {
         $("form-message").textContent = `Preparing${label} browser conversion...`;
         try {
           const {buffer, width, height} = await encodeInBrowser(file, {
-            preset, codec,
+            preset, codec, compression: presetCompression ? compression : null,
             cap: sizeTarget ? Math.floor(targetMb * 1000000) : null,
             maxBytes: remaining,
           }, percent => {

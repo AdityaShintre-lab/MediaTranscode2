@@ -5,3 +5,12 @@ venv/
 .env
 uploads/*
 converted/*
+
+# Local deployment credentials and private project notes
+.env.*
+!.env.example
+.vercel/
+private/
+*.pem
+*.key
+client_secret*.json
