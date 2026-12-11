@@ -1,0 +1,42 @@
+name: Production health
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: production-health
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check the live converter and conversion API
+        id: probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --max-time 20 --retry 1 https://mediatranscode.vercel.app/ -o /tmp/page
+          grep -q 'id="upload-form"' /tmp/page
+          curl --fail --silent --show-error --max-time 70 --retry 1 https://mediatranscode2-api.onrender.com/api/health -o /tmp/health
+          jq -e '.status == "ok" and .ffmpeg == true and .ffprobe == true' /tmp/health
+      - name: Track an outage until recovery
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEALTH: ${{ steps.probe.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Production health check failed"
+          incident=$(gh issue list --author 'app/github-actions' --state open --search "\"$title\" in:title" --json number,title --jq '.[] | select(.title=="Production health check failed") | .number' | head -1)
+          if [[ "$HEALTH" == "failure" && -z "$incident" ]]; then
+            gh issue create --title "$title" --body "The public converter or API failed its availability check. [Run details]($RUN_URL)."
+          elif [[ "$HEALTH" == "success" && -n "$incident" ]]; then
+            gh issue close "$incident" --comment "The frontend and API recovered. [Passing check]($RUN_URL)."
+          fi

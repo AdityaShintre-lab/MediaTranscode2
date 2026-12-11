@@ -9,7 +9,7 @@ const PRESET_BOXES = {
   "480p": [854, 480],
 };
 
-self.onmessage = async ({ data: { file, preset, codec, cap, maxBytes } }) => {
+self.onmessage = async ({ data: { file, preset, codec, compression, cap, maxBytes } }) => {
   const input = new Input({ source: new BlobSource(file), formats: [MP4, QTFF, MATROSKA] });
   try {
     if (!self.VideoEncoder || !self.VideoDecoder) throw new Error("WebCodecs is unavailable.");
@@ -31,7 +31,26 @@ self.onmessage = async ({ data: { file, preset, codec, cap, maxBytes } }) => {
     const audioOptions = { codec: "aac" };
     const keepOriginalStreams = cap && file.size <= cap * 0.95 && inputCodec === codec &&
       (!audio || await audio.getCodec() === "aac");
-    if (cap && !keepOriginalStreams) {
+    if (compression) {
+      // Budget from the whole clip so a complex opening scene cannot inflate the estimate.
+      const fraction = { light: 0.78, balanced: 0.55, strong: 0.32 }[compression];
+      const rate = Math.floor(file.size * 8 / duration * fraction);
+      let audioRate = 0;
+      if (audio) {
+        const stats = await audio.computePacketStats(200);
+        const budget = Math.min(128000, Math.max(16000, Math.floor(rate / 5)));
+        if (await audio.getCodec() === "aac" && stats.averageBitrate > 0 && stats.averageBitrate <= budget) {
+          audioRate = Math.ceil(stats.averageBitrate);
+        } else {
+          audioRate = budget;
+          audioOptions.bitrate = budget;
+          audioOptions.forceTranscode = true;
+        }
+      }
+      if (rate - audioRate < 10000) throw new Error("This bitrate needs server compression.");
+      video.bitrate = rate - audioRate;
+      video.forceTranscode = true;
+    } else if (cap && !keepOriginalStreams) {
       const rate = Math.floor((cap * 0.90 - 24576) * 8 / duration);
       const sourceAudioRate = audio && await audio.getCodec() === "aac"
         ? Math.ceil((await audio.computePacketStats(200)).averageBitrate * 1.1) : 0;
@@ -94,6 +113,7 @@ self.onmessage = async ({ data: { file, preset, codec, cap, maxBytes } }) => {
     };
     await conversion.execute();
     const buffer = target.buffer;
+    if (compression && buffer?.byteLength >= file.size) throw new Error("Device compression did not reduce the file size.");
     if (!buffer?.byteLength || buffer.byteLength > maxBytes || (cap && buffer.byteLength > cap)) {
       throw new Error("Browser output could not meet the requested file size.");
     }
