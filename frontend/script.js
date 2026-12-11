@@ -164,7 +164,7 @@ function readableSize(mb) {
 const retryPending = new Set();
 const retryable = job => job?.status === "Failed" && Number(job.retry_until) > Date.now() / 1000;
 const retryAction = job => retryable(job)
-  ? `<button class="job-link" type="button" data-retry-job="${esc(job.id)}"${retryPending.has(job.id) ? " disabled" : ""}>Retry without upload</button>`
+  ? `<button class="job-link" type="button" data-retry-job="${esc(job.id)}"${retryPending.has(job.id) ? " disabled" : ""}>${job.checkpoint_progress ? "Resume from " + job.checkpoint_progress + "%" : "Retry without upload"}</button>`
   : "";
 
 function outputActions(job, downloadLabel) {
@@ -185,7 +185,7 @@ function renderJobs(force = false) {
   );
   const digest = JSON.stringify({
     filter, search, pending: [...retryPending],
-    list: list.map(j => [j.id, j.status, j.progress, j.output_size, j.size_change_percent, j.error, j.notice, j.enhancement_applied, j.retry_until]),
+    list: list.map(j => [j.id, j.status, j.progress, j.output_size, j.size_change_percent, j.error, j.notice, j.enhancement_applied, j.retry_until, j.checkpoint_progress]),
   });
   if (!force && digest === lastRenderDigest) return;
   lastRenderDigest = digest;
