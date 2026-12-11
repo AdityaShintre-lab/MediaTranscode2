@@ -12,7 +12,7 @@ from backend.app import (
     app, OWNER_KEY_MIN_LENGTH, jobs, created, lock, owner_key_hash,
     video_info, convert, source_refcounts, release_source_reference, validate_output,
     active_processes, run_ffmpeg, run_job, RetrySource, retry_sources, SERVE_FRONTEND, upload_attempts,
-    fit_preset_box,
+    fit_preset_box, ticket_attempts, upload_tickets,
 )
 
 
@@ -24,6 +24,8 @@ class MediaTranscodeAPITests(unittest.TestCase):
     def tearDown(self):
         with lock:
             upload_attempts.clear()
+            ticket_attempts.clear()
+            upload_tickets.clear()
 
     def test_oversized_compression_is_rejected_before_queueing(self):
         with patch("backend.app.COMPRESSION_MEMORY_PROFILE", True), patch(
@@ -127,6 +129,19 @@ class MediaTranscodeAPITests(unittest.TestCase):
     def test_probe_timeout_retains_source_for_retry(self):
         with patch("backend.app.video_info", side_effect=subprocess.TimeoutExpired("ffprobe", 30)):
             self.check_retryable_timeout()
+
+    def test_ticket_limits_are_per_connection_and_separate_from_uploads(self):
+        headers = {"X-Owner-Key": self.owner_key}
+        with patch("backend.app.MAX_PENDING_TICKETS_PER_IP", 1), patch("backend.app.TICKET_RATE_LIMIT", 2):
+            issued = self.client.post("/api/upload-tickets", headers=headers)
+            self.assertEqual(issued.status_code, 201)
+            other = {"X-Owner-Key": "b" * OWNER_KEY_MIN_LENGTH}
+            self.assertEqual(self.client.post("/api/upload-tickets", headers=other).status_code, 429)
+            self.client.delete("/api/upload-tickets/" + issued.json["ticket"], headers=headers)
+            self.assertEqual(self.client.post("/api/upload-tickets", headers=headers).status_code, 429)
+            self.assertEqual(self.client.post("/api/upload-tickets", headers=other,
+                             environ_overrides={"REMOTE_ADDR": "192.0.2.1"}).status_code, 201)
+            self.assertFalse(upload_attempts)
 
     def test_cancel_upload_during_probe_prevents_all_sibling_jobs(self):
         headers = {"X-Owner-Key": self.owner_key}
