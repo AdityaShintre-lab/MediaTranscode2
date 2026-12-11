@@ -70,6 +70,9 @@ class FFmpegIntegrationTests(unittest.TestCase):
                 source_size = len(extra.get("video_bytes", self.video_bytes))
                 expected_change = round((1 - output.stat().st_size / source_size) * 100, 1)
                 self.assertEqual(latest[job_id]["size_change_percent"], expected_change)
+                if extra.get("verify_streams"):
+                    self.assertEqual(latest[job_id]["encoder"], "copy")
+                    self.assertEqual(self.stream_hashes(output), extra["verify_streams"])
             cleanup_deadline = time.time() + 3
             while (UPLOADS / source_name).exists() and time.time() < cleanup_deadline:
                 time.sleep(0.1)
@@ -80,6 +83,30 @@ class FFmpegIntegrationTests(unittest.TestCase):
 
     def test_multiple_quality_outputs_from_one_upload(self):
         self.run_upload({"operation": "convert", "preset": "480p", "presets": "480p,720p"})
+
+    @staticmethod
+    def stream_hashes(path):
+        return subprocess.check_output(
+            ["ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0", "-map", "0:a:0",
+             "-c", "copy", "-f", "streamhash", "-"],
+            timeout=30,
+        )
+
+    def test_matching_resolution_preserves_h264_and_aac_streams(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = os.path.join(folder, "matching.mov")
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", self.video_path, "-vf", "scale=640:480",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "copy", fixture],
+                check=True,
+                timeout=30,
+            )
+            with open(fixture, "rb") as video:
+                self.run_upload({
+                    "filename": "matching.mov",
+                    "video_bytes": video.read(),
+                    "verify_streams": self.stream_hashes(fixture),
+                })
 
     def test_portrait_odd_sized_video_without_audio(self):
         with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as fixture:

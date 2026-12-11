@@ -226,12 +226,15 @@ def video_info(path):
     command = [
         "ffprobe", "-v", "error", "-protocol_whitelist", "file",
         "-f", input_demuxer(path), "-show_entries",
-        "format=duration:stream=codec_type,width,height,color_transfer:stream_side_data=rotation:stream_tags=rotate", "-of", "json", str(path)
+        "format=duration:stream=codec_type,codec_name,codec_tag_string,profile,pix_fmt,level,field_order,width,height,color_transfer"
+        ":stream_side_data=side_data_type,rotation:stream_tags=rotate", "-of", "json", str(path)
     ]
     result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=30)
     import json
     data = json.loads(result.stdout)
-    video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video" and s.get("width")), {})
+    streams = data.get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video" and s.get("width")), {})
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
     duration = float(data.get("format", {}).get("duration", 0))
     width = int(video.get("width") or 0)
     height = int(video.get("height") or 0)
@@ -254,7 +257,18 @@ def video_info(path):
     return {
         "duration": round(duration, 1),
         "duration_exact": duration,
-        "has_audio": any(stream.get("codec_type") == "audio" for stream in data.get("streams", [])),
+        "has_audio": audio is not None,
+        "copy_compatible_audio": audio is None or (audio.get("codec_name") == "aac" and audio.get("profile") == "LC"),
+        "copy_compatible_video": (
+            video.get("codec_name") == "h264"
+            and video.get("codec_tag_string") == "avc1"
+            and video.get("profile") in {"Constrained Baseline", "Baseline", "Main", "High"}
+            and video.get("pix_fmt") == "yuv420p"
+            and video.get("field_order") == "progressive"
+            and 0 < (video.get("level") or 0) <= 42
+            and not is_hdr and not rotation
+            and not any(side.get("side_data_type") == "Display Matrix" for side in video.get("side_data_list", []))
+        ),
         "width": width,
         "height": height,
         "rotation": rotation,
@@ -473,8 +487,6 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 crf, encode_preset = None, "superfast"
             else:
                 raise JobError("Choose a valid compression mode.")
-        else:
-            crf, encode_preset = "18", "veryfast"
         if operation == "convert" and enhance and info["width"] and info["height"]:
             target_width, target_height, scale_factor = enhanced_output_size(
                 info["width"], info["height"], preset
@@ -514,10 +526,9 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             not COMPRESSION_MEMORY_PROFILE or info["width"] % 2 or info["height"] % 2
         ):
             video_filters = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-        if video_filters:
-            command_prefix += ["-vf", video_filters]
         command_prefix += ["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
-        command_prefix += ["-c:a", "aac", "-b:a", "128k" if operation == "compress" else "192k"]
+        filter_args = ["-vf", video_filters] if video_filters else []
+        audio_args = ["-c:a", "aac", "-b:a", "128k" if operation == "compress" else "192k"]
         command_suffix = [
             "-movflags", "+faststart",
             "-progress", "pipe:1", "-nostats", str(output)
@@ -536,11 +547,21 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 encoder_args = target_encoder_args(target_video_bitrate, encode_preset)
             else:
                 encoder_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", encode_preset, "-crf", crf]
-            encoder_attempts.append(("libx264", encoder_args + memory_args))
+            encoder_attempts.append(("libx264", filter_args + audio_args + encoder_args + memory_args))
         else:
+            # When the requested height already matches, copying the compatible video
+            # avoids both encoder work and another lossy compression pass.
+            if (not enhancement_applied and info.get("copy_compatible_video")
+                    and info["height"] == PRESET_BOXES[preset][1] and info["width"] % 2 == 0):
+                copy_audio_args = ["-c:a", "copy"] if info.get("copy_compatible_audio") else audio_args
+                encoder_attempts.append(("copy", copy_audio_args + ["-c:v", "copy"]))
             if os.name == "nt":
-                encoder_attempts.append(("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "20"]))
-            encoder_attempts.append(("libx264", ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18"]))
+                encoder_attempts.append(("h264_qsv", filter_args + audio_args + [
+                    "-c:v", "h264_qsv", "-global_quality", "20",
+                ]))
+            encoder_attempts.append(("libx264", filter_args + audio_args + [
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18",
+            ]))
 
         last_notes = deque(maxlen=8)
         for index, (encoder_name, encoder_args) in enumerate(encoder_attempts):
@@ -553,6 +574,11 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             last_notes = notes
             if is_cancelled(job_id) or code == CANCELLED:
                 raise JobCancelled()
+            if code == 0 and encoder_name == "copy":
+                copy_error = validate_output(output, info)
+                if copy_error:
+                    notes.append(copy_error)
+                    code = 1
             if code == 0:
                 with lock:
                     jobs[job_id]["encoder"] = encoder_name
@@ -582,7 +608,8 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 raise JobCancelled()
             output.unlink(missing_ok=True)
             code, notes = run_ffmpeg(
-                command_prefix + target_encoder_args(retry_rate, encode_preset) + memory_args + command_suffix,
+                command_prefix + filter_args + audio_args
+                + target_encoder_args(retry_rate, encode_preset) + memory_args + command_suffix,
                 job_id, total,
             )
             if code == CANCELLED or is_cancelled(job_id):
@@ -594,7 +621,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             if code != 0 or not output.is_file() or output.stat().st_size > target_cap:
                 raise JobError("Could not fit this video under the target. Choose a larger size.")
 
-        validation_error = validate_output(output, info)
+        validation_error = None if encoder_name == "copy" else validate_output(output, info)
         if validation_error:
             app.logger.warning("Output validation failed for job %s: %s", job_id, validation_error)
             raise JobError("The converted file was incomplete. Please try again.")
