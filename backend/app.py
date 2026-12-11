@@ -291,6 +291,7 @@ def video_info(path):
 
 
 COMPRESSION_MEMORY_PROFILE = os.environ.get("COMPRESSION_MEMORY_PROFILE", "1") != "0"
+CONVERSION_MEMORY_PROFILE = os.environ.get("CONVERSION_MEMORY_PROFILE", "1") != "0"
 
 
 def require_supported_compression_size(info):
@@ -521,6 +522,13 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         if is_cancelled(job_id):
             raise JobCancelled()
         video_filters = PRESETS[preset][1] if operation == "convert" else None
+        if operation == "convert" and CONVERSION_MEMORY_PROFILE:
+            width, height = info["width"], info["height"]
+            if max(width, height) > 4096 or width * height > 4096 * 2160:
+                raise JobError("This video exceeds the server's 4K input limit. Reduce the source resolution and try again.")
+            target_height = PRESET_BOXES[preset][1]
+            if width * target_height > 4096 * height:
+                video_filters = f"scale=4096:{target_height}:force_original_aspect_ratio=decrease:force_divisible_by=2"
         enhancement_applied = False
         compression_settings = {"light": ("24", "veryfast"), "balanced": ("28", "veryfast"), "strong": ("32", "veryfast")}
         target_video_bitrate = None
@@ -569,7 +577,8 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-protocol_whitelist", "file", "-f", input_demuxer(source),
         ]
-        if operation == "compress" and COMPRESSION_MEMORY_PROFILE:
+        limit_memory = COMPRESSION_MEMORY_PROFILE if operation == "compress" else CONVERSION_MEMORY_PROFILE
+        if limit_memory:
             command_prefix += ["-threads", "1", "-filter_threads", "1"]
         command_prefix += ["-i", str(source)]
         if operation == "compress" and (
@@ -590,7 +599,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         encoder_attempts = []
         memory_args = (
             ["-threads", "1", "-x264-params", "rc-lookahead=4:sync-lookahead=0:ref=1"]
-            if COMPRESSION_MEMORY_PROFILE else []
+            if limit_memory else []
         )
         if operation == "compress":
             if target_video_bitrate is not None:
@@ -613,7 +622,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 ]))
             encoder_attempts.append(("libx264", filter_args + audio_args + [
                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18",
-            ]))
+            ] + memory_args))
 
         last_notes = deque(maxlen=8)
         for index, (encoder_name, encoder_args) in enumerate(encoder_attempts):
