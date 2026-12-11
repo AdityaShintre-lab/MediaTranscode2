@@ -551,9 +551,11 @@ def run_ffmpeg(command, job_id, total_duration):
             job = jobs.get(job_id, {})
             progress = job.get("progress", 0)
             operation = job.get("operation", "convert")
+            preset = job.get("preset")
+            enhanced = job.get("enhancement_applied", False)
         app.logger.warning(
-            "FFmpeg timed out for job %s (%s) after %.0fs, clip %.1fs, last progress %s%%",
-            job_id, operation, timeout_seconds, total_duration / 1_000_000, progress,
+            "FFmpeg timed out for job %s (%s, preset %s, enhanced %s) after %.0fs, clip %.1fs, last progress %s%%",
+            job_id, operation, preset, enhanced, timeout_seconds, total_duration / 1_000_000, progress,
         )
     return code, notes
 
@@ -659,13 +661,9 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 media_args = filter_args + audio_args
             encoder_attempts.append(("libx264", media_args + encoder_args + memory_args))
         else:
-            # When the requested preset canvas already matches, copying the compatible video
+            # When the source already fits the requested preset, copying compatible video
             # avoids both encoder work and another lossy compression pass.
-            long_side, short_side = PRESET_BOXES[preset]
-            if (not enhancement_applied and info.get("copy_compatible_video")
-                    and min(info["width"], info["height"]) == short_side
-                    and max(info["width"], info["height"]) <= long_side
-                    and info["width"] % 2 == 0 and info["height"] % 2 == 0):
+            if video_filters is None and info.get("copy_compatible_video"):
                 copy_audio_args = ["-c:a", "copy"] if info.get("copy_compatible_audio") else audio_args
                 encoder_attempts.append(("copy", copy_audio_args + ["-c:v", "copy"]))
             if os.name == "nt":

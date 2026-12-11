@@ -92,7 +92,10 @@ class FFmpegIntegrationTests(unittest.TestCase):
                 self.client.delete(f"/api/jobs/{job_id}", headers={"X-Owner-Key": self.owner})
 
     def test_multiple_quality_outputs_from_one_upload(self):
-        self.run_upload({"operation": "convert", "preset": "480p", "presets": "480p,720p"})
+        self.run_upload({
+            "operation": "convert", "presets": "1080p,720p",
+            "verify_streams": self.stream_hashes(self.video_path),
+        })
 
     @staticmethod
     def stream_hashes(path):

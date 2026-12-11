@@ -532,7 +532,8 @@ $("upload-form").addEventListener("submit", async event => {
     $("form-message").textContent = "Enter a target from 0.03 MB to 750 MB.";
     return;
   }
-  const browserShapeOk = sizeTarget || (operation === "convert" && qualities.length === 1 && !enhance);
+  const browserShapeOk = sizeTarget || (operation === "convert" && !enhance &&
+    (encoder !== "av1" || qualities.length === 1));
   const browserSizeOk = file.size <= 100 * 1024 * 1024;
   const browserCodecReady = window.isSecureContext && typeof Worker === "function" &&
     typeof VideoEncoder === "function" && typeof VideoDecoder === "function";
@@ -559,51 +560,69 @@ $("upload-form").addEventListener("submit", async event => {
   const form = new FormData();
   form.append("video", file);
   form.append("owner_key", ownerKey);
-  form.append("preset", qualities[0] || "720p");
-  form.append("presets", qualities.join(","));
   form.append("operation", $("operation").value);
   form.append("compression", $("compression").value);
   form.append("target_size_mb", $("target-size-mb").value);
   form.append("enhance", $("enhance-sharpness").checked ? "true" : "false");
   try {
-    const remaining = MAX_BROWSER_BYTES - [...browserOutputs.values()].reduce((sum, blob) => sum + blob.size, 0);
-    if (encoder !== "server" && browserEligible && remaining > 0) {
-      try {
-        $("upload-button").textContent = "Converting on device...";
-        $("form-message").textContent = "Preparing browser conversion...";
-        const output = await encodeInBrowser(file, {
-          preset: qualities[0],
-          codec: encoder === "av1" ? "av1" : "avc",
-          cap: sizeTarget ? Math.floor(targetMb * 1000000) : null,
-          maxBytes: remaining,
-        }, percent => {
-          $("upload-progress").value = percent;
-          $("form-message").textContent = `Converting on this device · ${percent}%`;
-        });
-        const blob = new Blob([output.buffer], {type: "video/mp4"});
+    let remaining = MAX_BROWSER_BYTES - [...browserOutputs.values()].reduce((sum, blob) => sum + blob.size, 0);
+    const requested = sizeTarget ? [qualities[0]] : qualities;
+    const pending = [];
+    if (encoder !== "server" && browserEligible) {
+      const completed = [];
+      const codec = encoder === "av1" ? "av1" : "avc";
+      const mbUnit = sizeTarget ? 1000000 : 1048576;
+      $("upload-button").textContent = "Converting on device...";
+      for (const preset of requested) {
+        if (remaining <= 0) {
+          pending.push(preset);
+          continue;
+        }
+        const label = !sizeTarget && requested.length > 1 ? ` ${preset}` : "";
+        $("upload-progress").value = 0;
+        $("form-message").textContent = `Preparing${label} browser conversion...`;
+        try {
+          const {buffer, width, height} = await encodeInBrowser(file, {
+            preset, codec,
+            cap: sizeTarget ? Math.floor(targetMb * 1000000) : null,
+            maxBytes: remaining,
+          }, percent => {
+            $("upload-progress").value = percent;
+            $("form-message").textContent = `Converting${label} on this device · ${percent}%`;
+          });
+          const blob = new Blob([buffer], {type: "video/mp4"});
+          remaining -= blob.size;
+          completed.push({preset, width, height, blob});
+        } catch (error) {
+          if (error.name === "AbortError") throw error;
+          console.debug("Browser conversion unavailable:", error.message);
+          if (encoder === "av1") throw new Error("This browser could not finish this AV1 export. Choose Automatic H.264 to use the server fallback.");
+          pending.push(preset);
+        }
+      }
+      for (const {preset, width, height, blob} of completed) {
         const id = "browser-" + crypto.randomUUID();
         browserOutputs.set(id, blob);
-        const mbUnit = sizeTarget ? 1000000 : 1048576;
         jobs.set(id, {
-          id, onDevice: true, filename: file.name, operation, compression, preset: qualities[0],
+          id, onDevice: true, filename: file.name, operation, compression, preset,
           status: "Done", progress: 100, size: file.size / mbUnit,
-          output_size: blob.size / mbUnit, resolution: `${output.width} × ${output.height}`,
+          output_size: blob.size / mbUnit, resolution: `${width} × ${height}`,
           size_change_percent: Math.round((1 - blob.size / file.size) * 1000) / 10,
           notice: `${encoder === "av1" ? "AV1" : "H.264"} · Converted on this device. Download before closing or refreshing this tab.`,
         });
-        renderJobs(true);
+      }
+      if (completed.length) renderJobs(true);
+      if (!pending.length) {
         resetUploadForm();
         $("form-message").textContent = "Conversion complete.";
         toast("Your video is ready to review.");
         showPage("library");
         return;
-      } catch (error) {
-        if (error.name === "AbortError") throw error;
-        console.debug("Browser conversion unavailable:", error.message);
-        if (encoder === "av1") throw new Error("This browser could not finish this AV1 export. Choose Automatic H.264 to use the server fallback.");
       }
-    }
+    } else pending.push(...qualities);
     if (encoder === "av1") throw new Error("Free some browser workspace by downloading and deleting a finished video, or choose H.264.");
+    form.append("preset", pending[0] || "720p");
+    form.append("presets", pending.join(","));
     $("upload-button").textContent = "Uploading...";
     $("upload-progress").value = 0;
     const uploadLabel = encoder === "auto" && browserEligible
