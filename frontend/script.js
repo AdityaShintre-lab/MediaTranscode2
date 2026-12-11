@@ -115,7 +115,7 @@ function readableSize(mb) {
 const retryPending = new Set();
 const retryable = job => job?.status === "Failed" && Number(job.retry_until) > Date.now() / 1000;
 const retryAction = job => retryable(job)
-  ? `<button class="job-link" type="button" data-retry-job="${esc(job.id)}"${retryPending.has(job.id) ? " disabled" : ""}>Retry</button>`
+  ? `<button class="job-link" type="button" data-retry-job="${esc(job.id)}"${retryPending.has(job.id) ? " disabled" : ""}>Retry without upload</button>`
   : "";
 
 function outputActions(job, downloadLabel) {
