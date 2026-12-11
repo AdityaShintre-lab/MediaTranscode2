@@ -56,7 +56,7 @@ self.onmessage = async ({ data: { file, preset, codec, cap, maxBytes } }) => {
     } else if (!cap) {
       const outputHeight = Number.parseInt(preset, 10);
       const outputWidth = Math.max(2, Math.round(width * outputHeight / height / 2) * 2);
-      if (outputWidth > 1920 || (outputHeight * outputWidth) > 1920 * 1080) {
+      if (outputHeight > height || outputWidth > 1920 || (outputHeight * outputWidth) > 1920 * 1080) {
         throw new Error("This output size needs server processing.");
       }
       if (outputHeight !== height || outputWidth !== width || inputCodec !== codec) {
