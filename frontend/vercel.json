@@ -1,6 +1,10 @@
 {
   "rewrites": [
     {
+      "source": "/api/auth/:path*",
+      "destination": "https://mediatranscode2-api.onrender.com/api/auth/:path*"
+    },
+    {
       "source": "/assets/:path*",
       "destination": "/:path*"
     }

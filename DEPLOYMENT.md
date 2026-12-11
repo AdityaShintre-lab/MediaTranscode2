@@ -126,9 +126,28 @@ Open http://127.0.0.1:8000. Flask serves the frontend and the API from one addre
 leaves the API address empty and no CORS is involved. `gunicorn` in `requirements.txt` is skipped on
 Windows automatically.
 
+## Optional Google sign-in
+
+The public workspace works without an account. Google sign-in only identifies the visitor in
+Profile. The upload queue and downloads are still owned by the browser tab.
+
+1. In Google Auth Platform, create or reuse a Web application OAuth client and authorize
+   `https://mediatranscode.vercel.app` under JavaScript origins. Configure the consent screen
+   for the intended audience. The app only needs basic Google identity.
+2. In the Render service environment, set `GOOGLE_SIGN_IN_CLIENT_ID` to the public Web client ID
+   and `AUTH_SESSION_SECRET` to a random value of at least 32 characters. Store the secret only
+   in Render. The Google OAuth client secret is not used.
+3. Deploy the backend and frontend. Vercel proxies only `/api/auth/*` to Render so the
+   profile session cookie is scoped to the website. `AUTH_ORIGIN` defaults to the public
+   Vercel origin and can be set to an exact HTTPS origin for a different deployment.
+4. Verify that a guest can convert without signing in, that Google sign-in displays a name
+   in Profile, and that signing out leaves the current tab's guest jobs accessible.
+
+When either required environment value is missing, Profile stays in guest mode.
+
 ## Security boundaries and remaining limitations
 
-- **No user accounts or full authentication.** The browser creates a random session capability and sends it
+- **Processing jobs use browser-tab ownership.** The browser creates a random session capability and sends it
   in the `X-Owner-Key` header. The backend stores only its SHA-256 hash with each in-memory job and checks
   it for listing, cancellation, deletion and download. This is basic per-browser-session isolation, not
   identity verification, account recovery, or a substitute for third-party API authentication.

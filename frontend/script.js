@@ -1,8 +1,9 @@
 // The workspace: navigation, uploads, conversion queue. Independent of the cinematic
 // layers (js/main.js), so it keeps working if WebGL, video or GSAP are unavailable.
 import { Sound } from './js/sound.js';
+import { refreshProfile } from './js/profile.js';
 
-const pages = ["library", "upload", "queue", "presets", "settings"];
+const pages = ["library", "upload", "queue", "presets", "settings", "profile"];
 const jobs = new Map();
 const $ = (id) => document.getElementById(id);
 const OWNER_KEY_STORAGE = "mediatranscode-owner-key";
@@ -73,12 +74,15 @@ async function apiJson(path, options) {
 function showPage(name) {
   pages.forEach(page => {
     $(`${page}-page`).classList.toggle("active-page", page === name);
-    const item = document.querySelector(`[data-page="${page}"]`);
-    item?.classList.toggle("active", page === name);
-    page === name ? item?.setAttribute("aria-current", "page") : item?.removeAttribute("aria-current");
+    document.querySelectorAll(`[data-page="${page}"]`).forEach(item => {
+      item.classList.toggle("active", page === name);
+      if (page === name) item.setAttribute("aria-current", "page");
+      else item.removeAttribute("aria-current");
+    });
   });
-  const titles = {library:"Video Library",upload:"Upload Clip",queue:"Queue Tracker",presets:"Preset Profiles",settings:"Settings"};
+  const titles = {library:"Video Library",upload:"Upload Clip",queue:"Queue Tracker",presets:"Preset Profiles",settings:"Settings",profile:"Profile"};
   $("page-title").textContent = titles[name];
+  if (name === "profile") refreshProfile();
 }
 
 // Delegated, so buttons that are re-rendered later (empty states) keep working.

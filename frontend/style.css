@@ -45,10 +45,15 @@ button,input,select{font:inherit;color:inherit}
 .nav-item.active{color:var(--star);background:linear-gradient(90deg,#9a7bff38,#9a7bff0d)}
 .nav-item.active .ico{color:var(--ember)}
 .nav-count{margin-left:auto;font-size:12px;border-radius:20px;background:#9a7bff3b;padding:2px 9px;color:var(--star);font-variant-numeric:tabular-nums}
-.sidebar-bottom{margin-top:auto;border-top:1px solid var(--line);padding:18px 4px 0;display:flex;align-items:center;gap:11px;font-size:14px}
+.sidebar-bottom{margin-top:auto;border:0;border-top:1px solid var(--line);background:none;text-align:left;padding:18px 8px 8px;display:flex;align-items:center;gap:11px;font-size:14px;cursor:pointer}
+.sidebar-bottom:hover,.sidebar-bottom.active{background:#8f9be014;border-radius:12px}
 .sidebar-bottom b{font-weight:600}.sidebar-bottom small{display:block;color:var(--dim);margin-top:2px;font-size:13px}
 .avatar{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:radial-gradient(circle at 35% 30%,#c9b6ff,#5b3fd1);font-size:12px;font-weight:700}
-.dots{margin-left:auto;color:var(--dim)}
+.sidebar .mobile-profile{display:none}
+.profile-card h3{margin:0 0 8px;font-size:17px}
+.profile-card [role=status]:empty{display:none}
+.profile-card #google-sign-in:not(:empty){margin:14px 0}
+.profile-card [hidden]{display:none}
 
 .main{max-width:1500px;width:100%;padding:36px 5.2% 26px;min-width:0}
 .topbar{display:flex;justify-content:space-between;align-items:center;gap:20px;border-bottom:1px solid var(--line);padding-bottom:24px}
@@ -134,7 +139,7 @@ footer{border-top:1px solid var(--line);margin-top:58px;padding-top:18px;color:v
 @media(max-width:700px){
   .app-frame{display:block}.sidebar{position:static;height:auto;width:100%;padding:16px;display:block;border-right:0;border-bottom:1px solid var(--line)}
   .sidebar .brand{margin:0 4px 14px}.side-label,.sidebar-bottom{display:none}
-  .sidebar .nav-item{display:inline-flex;width:auto;padding:10px 12px;font-size:14px;gap:8px}.nav-count{margin-left:2px}
+  .sidebar .nav-item,.sidebar .mobile-profile{display:inline-flex;width:auto;padding:10px 12px;font-size:14px;gap:8px}.nav-count{margin-left:2px}
   .main{padding:24px 16px 84px}.topbar{align-items:flex-start}.page-title{font-size:26px}.online-text,.online-dot{display:none}.primary.small{margin:0}
   .welcome-row{margin:26px 0 22px;align-items:flex-start}.toolbar{flex-wrap:wrap}.toolbar select{width:100%}
   .video-grid,.preset-grid,.settings-card{grid-template-columns:1fr}.queue-card{align-items:flex-start}.queue-right{min-width:70px}
