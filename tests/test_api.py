@@ -1,5 +1,6 @@
 import io
 import os
+import subprocess
 import threading
 import tempfile
 import time
@@ -123,7 +124,57 @@ class MediaTranscodeAPITests(unittest.TestCase):
                     created.pop(job_id, None)
                     source_refcounts.pop(source.name, None)
 
+    def test_probe_timeout_retains_source_for_retry(self):
+        with patch("backend.app.video_info", side_effect=subprocess.TimeoutExpired("ffprobe", 30)):
+            self.check_retryable_timeout()
+
+    def test_cancel_upload_during_probe_prevents_all_sibling_jobs(self):
+        headers = {"X-Owner-Key": self.owner_key}
+        ticket = self.client.post("/api/upload-tickets", headers=headers).json["ticket"]
+        url = f"/api/upload-tickets/{ticket}"
+
+        def cancel_while_probing(path):
+            with app.test_client() as client:
+                self.assertEqual(client.delete(url, headers=headers).status_code, 200)
+            return {"width": 640, "height": 360, "resolution": "640 x 360", "duration": 1}
+
+        with patch("backend.app.video_info", side_effect=cancel_while_probing), patch("backend.app.JOB_EXECUTOR.submit") as submit:
+            response = self.client.post(url, headers=headers, data={
+                "owner_key": self.owner_key, "presets": "1080p,720p",
+                "video": (io.BytesIO(b"fixture"), "clip.mp4"),
+            })
+        self.assertEqual(response.status_code, 409)
+        submit.assert_not_called()
+
+    def test_ticket_cancels_only_owners_siblings_after_admission(self):
+        headers = {"X-Owner-Key": self.owner_key}
+        ticket = self.client.post("/api/upload-tickets", headers=headers).json["ticket"]
+        url = f"/api/upload-tickets/{ticket}"
+        info = {"width": 640, "height": 360, "resolution": "640 x 360", "duration": 1}
+        with patch("backend.app.video_info", return_value=info), patch("backend.app.JOB_EXECUTOR.submit") as submit:
+            response = self.client.post(url, headers=headers, data={
+                "owner_key": self.owner_key, "presets": "1080p,720p",
+                "video": (io.BytesIO(b"fixture"), "clip.mp4"),
+            })
+        self.assertEqual(response.status_code, 201)
+        ids = [job["id"] for job in response.json["jobs"]]
+        try:
+            self.client.delete(url, headers={"X-Owner-Key": "b" * OWNER_KEY_MIN_LENGTH})
+            self.assertEqual([jobs[i]["status"] for i in ids], ["Queued", "Queued"])
+            self.assertEqual(self.client.delete(url, headers=headers).status_code, 200)
+            self.assertEqual([jobs[i]["status"] for i in ids], ["Cancelled", "Cancelled"])
+        finally:
+            for call in submit.call_args_list:
+                worker, *args = call.args
+                worker(*args)
+            for i in ids:
+                self.client.delete(f"/api/jobs/{i}", headers=headers)
+
     def test_timeout_can_retry_without_upload_once(self):
+        with patch("backend.app.video_info", return_value={"width": 640, "height": 360, "duration": 1}):
+            self.check_retryable_timeout()
+
+    def check_retryable_timeout(self):
         job_id = "synthetic-timeout-test"
         headers = {"X-Owner-Key": self.owner_key}
         with tempfile.TemporaryDirectory() as dirname:
@@ -133,7 +184,7 @@ class MediaTranscodeAPITests(unittest.TestCase):
                 jobs[job_id] = {"id": job_id, "status": "Queued", "owner_hash": owner_key_hash(self.owner_key)}
                 source_refcounts[source.name] = 1
             try:
-                with patch("backend.app.video_info", return_value={"width": 640, "height": 360, "duration": 1}), patch(
+                with patch(
                     "backend.app.run_ffmpeg", return_value=(1, ["FFmpeg exceeded its processing time limit."])
                 ):
                     run_job(job_id, source, output, "480p")

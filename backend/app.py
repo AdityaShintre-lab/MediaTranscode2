@@ -112,6 +112,7 @@ MAX_RETRY_BYTES = MAX_UPLOAD_BYTES
 TEMPORARY_ERRNOS = {errno.EAGAIN, errno.EBUSY, errno.EINTR, errno.ETIMEDOUT}
 RETRY_ERROR = "The video processor was temporarily unavailable."
 CANCELLED = -999
+upload_tickets = {}  # (owner hash, ticket) -> expiration on the monotonic clock
 upload_attempts = defaultdict(deque)
 OWNER_KEY_MIN_LENGTH = 48
 UPLOAD_RATE_LIMIT = 4
@@ -566,7 +567,10 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         if is_cancelled(job_id):
             raise JobCancelled()
         source_size_bytes = source.stat().st_size
-        info = video_info(source)
+        try:
+            info = video_info(source)
+        except subprocess.TimeoutExpired as error:
+            raise RetryableJobError("Video analysis timed out. Retry if available.") from error
         if is_cancelled(job_id):
             raise JobCancelled()
         video_filters = None
@@ -881,8 +885,55 @@ def health():
     })
 
 
+@app.post("/api/upload-tickets")
+def create_upload_ticket():
+    owner = request.headers.get("X-Owner-Key", "")
+    if len(owner) < OWNER_KEY_MIN_LENGTH:
+        return jsonify(error="Missing browser session key."), 400
+    owner_hash = owner_key_hash(owner)
+    now = time.monotonic()
+    with lock:
+        for key in [key for key, expiry in upload_tickets.items() if expiry <= now]:
+            del upload_tickets[key]
+        if len(upload_tickets) >= 1024 or sum(key[0] == owner_hash for key in upload_tickets) >= 16:
+            return jsonify(error="Too many pending uploads. Try again later."), 429
+        ticket = uuid.uuid4().hex
+        upload_tickets[owner_hash, ticket] = now + 3600
+    return jsonify(ticket=ticket), 201
+
+
+@app.delete("/api/upload-tickets/<ticket>")
+def cancel_upload_ticket(ticket):
+    owner = request.headers.get("X-Owner-Key", "")
+    if len(owner) < OWNER_KEY_MIN_LENGTH:
+        return jsonify(error="Missing browser session key."), 400
+    owner_hash = owner_key_hash(owner)
+    with lock:
+        upload_tickets.pop((owner_hash, ticket), None)
+        siblings = [job["id"] for job in jobs.values()
+                    if job.get("group_id") == ticket and job.get("owner_hash") == owner_hash
+                    and job["status"] in ("Queued", "Processing")]
+    for job_id in siblings:
+        cancel_job(job_id)
+    return jsonify(message="Cancellation processed.")
+
+
+@app.post("/api/upload-tickets/<ticket>")
+def upload_with_ticket(ticket):
+    owner = request.headers.get("X-Owner-Key", "")
+    key = (owner_key_hash(owner), ticket)
+    with lock:
+        if upload_tickets.get(key, 0) <= time.monotonic():
+            return jsonify(error="Upload cancelled or expired."), 409
+    try:
+        return upload(ticket=ticket)
+    finally:
+        with lock:
+            upload_tickets.pop(key, None)
+
+
 @app.post("/api/upload")
-def upload():
+def upload(ticket=None):
     # Apply admission limits before Flask reads the multipart body.
     if not upload_rate_allowed(request.remote_addr or "unknown"):
         return jsonify(error="Too many uploads from this connection. Please wait 10 minutes before trying again."), 429
@@ -937,9 +988,12 @@ def upload():
         raise RequestEntityTooLarge()
     video.stream.seek(0)
 
-    upload_id = uuid.uuid4().hex[:10]
+    owner_hash = owner_key_hash(owner_key)
+    if ticket and owner_key != request.headers.get("X-Owner-Key"):
+        return jsonify(error="Browser session key mismatch."), 403
+    upload_id = ticket or uuid.uuid4().hex[:10]
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(video.filename).name)
-    original_source = UPLOADS / f"{upload_id}_{safe_name}"
+    original_source = UPLOADS / f"{uuid.uuid4().hex[:10]}_{safe_name}"
     try:
         video.save(original_source)
     except OSError:
@@ -988,11 +1042,12 @@ def upload():
     presets_to_process = selected_presets if operation == "convert" else [preset]
     source_size = round(original_source.stat().st_size / (1024 * 1024), 2)
 
-    owner_hash = owner_key_hash(owner_key)
-
     # Reserve capacity and create every sibling job in one critical section. This prevents
     # simultaneous uploads (or a multi-quality upload near the limit) from overfilling the queue.
     with lock:
+        if ticket is not None and upload_tickets.pop((owner_hash, ticket), 0) <= time.monotonic():
+            original_source.unlink(missing_ok=True)
+            return jsonify(error="Upload cancelled or expired."), 409
         active_jobs = [job for job in jobs.values() if job["status"] in ("Queued", "Processing")]
         if len(active_jobs) + len(presets_to_process) > MAX_ACTIVE_JOBS:
             original_source.unlink(missing_ok=True)
