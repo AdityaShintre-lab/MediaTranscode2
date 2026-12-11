@@ -79,7 +79,10 @@ async function loadProfile() {
   const data = await requestProfile("session");
   showProfile(data.profile);
   if (data.profile) return;
-  if (!data.enabled || data.origin !== location.origin) {
+  const originOk = Array.isArray(data.origins)
+    ? data.origins.includes(location.origin)
+    : data.origin === location.origin;
+  if (!data.enabled || !originOk) {
     buttonSlot.replaceChildren();
     status.textContent = "Sign-in is unavailable here. You can continue as a guest.";
     return;
