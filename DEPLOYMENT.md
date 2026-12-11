@@ -145,6 +145,17 @@ Profile. The upload queue and downloads are still owned by the browser tab.
 
 When either required environment value is missing, Profile stays in guest mode.
 
+## Browser conversion
+
+Single-resolution conversion and target-size compression can run in a WebCodecs worker
+for supported files up to 100 MB and 10 minutes. Automatic H.264 falls back to the server.
+AV1 is an experimental browser-only MP4 export and needs browser playback and encoding
+support. Browser output is held in the tab and should be downloaded before reloading.
+
+The lazy-loaded browser bundle uses unmodified Mediabunny 1.66.7 modules. The upstream
+source is in the [pinned package](https://www.npmjs.com/package/mediabunny/v/1.66.7),
+and the license is shipped beside the bundle at `frontend/vendor/MEDIABUNNY-LICENSE.txt`.
+
 ## Security boundaries and remaining limitations
 
 - **Processing jobs use browser-tab ownership.** The browser creates a random session capability and sends it

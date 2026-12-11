@@ -59,6 +59,7 @@ CLEANUP_AFTER_HOURS = env_number("CLEANUP_AFTER_HOURS", 0, float)
 # Windows can map these to the wrong type in its registry, which makes browsers
 # refuse JavaScript modules and fonts. Set them explicitly.
 mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/javascript", ".mjs")
 mimetypes.add_type("video/mp4", ".mp4")
 mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("font/woff2", ".woff2")
@@ -499,6 +500,14 @@ def run_ffmpeg(command, job_id, total_duration):
             active_processes.pop(job_id, None)
     if timed_out.is_set():
         notes.append("FFmpeg exceeded its processing time limit.")
+        with lock:
+            job = jobs.get(job_id, {})
+            progress = job.get("progress", 0)
+            operation = job.get("operation", "convert")
+        app.logger.warning(
+            "FFmpeg timed out for job %s (%s) after %.0fs, clip %.1fs, last progress %s%%",
+            job_id, operation, timeout_seconds, total_duration / 1_000_000, progress,
+        )
     return code, notes
 
 
@@ -656,7 +665,9 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             )
             if code == CANCELLED or is_cancelled(job_id):
                 raise JobCancelled()
-            if code != 0 and "FFmpeg exceeded its processing time limit." not in notes and any(
+            if "FFmpeg exceeded its processing time limit." in notes:
+                raise JobError("The server ran out of time on the second attempt to fit this file size. Try a larger target or a shorter clip.")
+            if code != 0 and any(
                 line.endswith("Resource temporarily unavailable") for line in notes
             ):
                 raise RetryableJobError(RETRY_ERROR)

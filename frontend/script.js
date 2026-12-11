@@ -5,6 +5,8 @@ import { refreshProfile } from './js/profile.js';
 
 const pages = ["library", "upload", "queue", "presets", "settings", "profile"];
 const jobs = new Map();
+const browserOutputs = new Map();
+const MAX_BROWSER_BYTES = 128 * 1024 * 1024;
 const $ = (id) => document.getElementById(id);
 const OWNER_KEY_STORAGE = "mediatranscode-owner-key";
 function getOwnerKey() {
@@ -158,6 +160,7 @@ function renderJobs() {
 }
 
 async function fetchOutput(id, action, signal) {
+  if (browserOutputs.has(id)) return browserOutputs.get(id);
   const response = await fetch(apiUrl("/api/" + action + "/" + encodeURIComponent(id)), {
     headers: {"X-Owner-Key": ownerKey},
     signal,
@@ -308,7 +311,11 @@ document.addEventListener("click", async event => {
   button.disabled = true;
   button.textContent = "Deleting...";
   try {
-    await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, {method: "DELETE", headers: {"X-Owner-Key": ownerKey}});
+    if (job.onDevice) {
+      browserOutputs.delete(jobId);
+    } else {
+      await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, {method: "DELETE", headers: {"X-Owner-Key": ownerKey}});
+    }
     jobs.delete(jobId);
     renderJobs();
     toast("Video and its files were deleted.");
@@ -353,23 +360,74 @@ operationSelect.addEventListener("change", updateOperationControls);
 compressionSelect.addEventListener("change", updateOperationControls);
 updateOperationControls();
 
+function encodeInBrowser(file, options, onProgress) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL("./js/browser-video-worker.js", import.meta.url), {type: "module"});
+    let idleTimer;
+    function finish(callback, value) {
+      clearTimeout(timeout);
+      clearTimeout(idleTimer);
+      worker.terminate();
+      callback(value);
+    }
+    const slow = () => finish(reject, new Error("Browser conversion took too long."));
+    const timeout = setTimeout(slow, 120000);
+    idleTimer = setTimeout(slow, 20000);
+    activeUpload = {abort: () => finish(reject, new DOMException("Conversion cancelled.", "AbortError"))};
+    worker.onerror = () => finish(reject, new Error("Browser conversion failed."));
+    worker.onmessage = ({data}) => {
+      if (data.error) finish(reject, new Error(data.error));
+      else if (data.buffer) finish(resolve, data);
+      else {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(slow, 20000);
+        onProgress(data.progress);
+      }
+    };
+    worker.postMessage({file, ...options});
+  });
+}
+
+function resetUploadForm() {
+  $("upload-form").reset();
+  updateOperationControls();
+  $("file-picked").textContent = "";
+}
+
 $("upload-form").addEventListener("submit", async event => {
   event.preventDefault();
+  if ($("upload-button").disabled) return;
   const file = fileInput.files[0];
   if (!file) return $("form-message").textContent = "Please choose a video file.";
   if (file.size > 750 * 1024 * 1024) return $("form-message").textContent = "This file is larger than 750 MB.";
   const operation = $("operation").value;
+  const compression = compressionSelect.value;
+  const encoder = $("video-encoder").value;
+  const enhance = $("enhance-sharpness").checked && operation === "convert";
   const qualities = selectedQuality();
   if (operation === "convert" && qualities.length === 0) {
     $("form-message").textContent = "Select at least one output quality.";
     return;
   }
+  const sizeTarget = operation === "compress" && compression === "target";
+  const targetMb = Number($("target-size-mb").value);
+  if (sizeTarget && (!Number.isFinite(targetMb) || targetMb < 0.03 || targetMb > 500)) {
+    $("form-message").textContent = "Enter a target from 0.03 MB to 500 MB.";
+    return;
+  }
+  const browserEligible = window.isSecureContext && typeof Worker === "function" &&
+    typeof VideoEncoder === "function" && typeof VideoDecoder === "function" &&
+    /\.(mp4|mov|mkv)$/i.test(file.name) && file.size <= 100 * 1024 * 1024 &&
+    (sizeTarget || (operation === "convert" && qualities.length === 1 && !enhance));
+  if (encoder === "av1" && (!browserEligible ||
+      !document.createElement("video").canPlayType('video/mp4; codecs="av01.0.08M.08"'))) {
+    $("form-message").textContent = "AV1 requires browser support and one output resolution or a target file size. Try H.264 for other videos.";
+    return;
+  }
   $("upload-button").disabled = true;
-  $("upload-button").textContent = "Uploading...";
   $("cancel-upload").hidden = false;
   $("upload-progress").hidden = false;
   $("upload-progress").value = 0;
-  $("form-message").textContent = "Uploading your video...";
 
   const form = new FormData();
   form.append("video", file);
@@ -381,10 +439,53 @@ $("upload-form").addEventListener("submit", async event => {
   form.append("target_size_mb", $("target-size-mb").value);
   form.append("enhance", $("enhance-sharpness").checked ? "true" : "false");
   try {
+    const remaining = MAX_BROWSER_BYTES - [...browserOutputs.values()].reduce((sum, blob) => sum + blob.size, 0);
+    if (encoder !== "server" && browserEligible && remaining > 0) {
+      try {
+        $("upload-button").textContent = "Converting on device...";
+        $("form-message").textContent = "Preparing browser conversion...";
+        const output = await encodeInBrowser(file, {
+          preset: qualities[0],
+          codec: encoder === "av1" ? "av1" : "avc",
+          cap: sizeTarget ? Math.floor(targetMb * 1000000) : null,
+          maxBytes: remaining,
+        }, percent => {
+          $("upload-progress").value = percent;
+          $("form-message").textContent = `Converting on this device · ${percent}%`;
+        });
+        const blob = new Blob([output.buffer], {type: "video/mp4"});
+        const id = "browser-" + crypto.randomUUID();
+        browserOutputs.set(id, blob);
+        jobs.set(id, {
+          id, onDevice: true, filename: file.name, operation, compression, preset: qualities[0],
+          status: "Done", progress: 100, size: file.size / 1048576,
+          output_size: blob.size / 1048576, resolution: `${output.width} × ${output.height}`,
+          size_change_percent: Math.round((1 - blob.size / file.size) * 1000) / 10,
+          notice: `${encoder === "av1" ? "AV1" : "H.264"} · Converted on this device. Download before closing or refreshing this tab.`,
+        });
+        renderJobs();
+        resetUploadForm();
+        $("form-message").textContent = "Conversion complete.";
+        toast("Your video is ready to review.");
+        showPage("library");
+        return;
+      } catch (error) {
+        if (error.name === "AbortError") throw error;
+        console.debug("Browser conversion unavailable:", error.message);
+        if (encoder === "av1") throw new Error("This browser could not finish this AV1 export. Choose Automatic H.264 to use the server fallback.");
+      }
+    }
+    if (encoder === "av1") throw new Error("Free some browser workspace by downloading and deleting a finished video, or choose H.264.");
+    $("upload-button").textContent = "Uploading...";
+    $("upload-progress").value = 0;
+    const uploadLabel = encoder === "auto" && browserEligible
+      ? "Browser conversion unavailable. Uploading to the server"
+      : "Uploading to the server";
+    $("form-message").textContent = uploadLabel + "...";
     const result = await uploadJson("/api/upload", form, (loaded, total) => {
       const percent = Math.round(loaded / total * 100);
       $("upload-progress").value = percent;
-      $("form-message").textContent = `Uploading ${percent}% · ${readableSize(loaded / 1024 / 1024)} of ${readableSize(total / 1024 / 1024)}`;
+      $("form-message").textContent = `${uploadLabel} · ${percent}% · ${readableSize(loaded / 1024 / 1024)} of ${readableSize(total / 1024 / 1024)}`;
     });
     const createdJobs = result.jobs || [result];
     createdJobs.forEach(job => {
@@ -392,9 +493,7 @@ $("upload-form").addEventListener("submit", async event => {
       jobs.set(job.id, job);
     });
     renderJobs();
-    $("upload-form").reset();
-    updateOperationControls();
-    $("file-picked").textContent = "";
+    resetUploadForm();
     $("form-message").textContent = operation === "compress" ? "Upload complete. Compression has started." : "Upload complete. Conversion has started.";
     toast("Your video has been added to the queue.");
     showPage("queue");
