@@ -23,6 +23,17 @@
       import('/assets/js/intro-entry.js').catch(console.error);
     }
   </script>
+  <script>
+    if (location.hostname === 'mediatranscode.vercel.app') {
+      window.va = window.va || function () {
+        (window.vaq = window.vaq || []).push(arguments);
+      };
+      const analyticsScript = document.createElement('script');
+      analyticsScript.src = '/_vercel/insights/script.js';
+      analyticsScript.async = true;
+      document.head.append(analyticsScript);
+    }
+  </script>
 </head>
 <body>
 
