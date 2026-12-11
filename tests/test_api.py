@@ -510,6 +510,53 @@ class MediaTranscodeAPITests(unittest.TestCase):
                 created.pop(job_id, None)
                 active_processes.pop(job_id, None)
 
+    def test_ffmpeg_watchdog_renews_only_for_advancing_media_time(self):
+        from unittest.mock import Mock
+
+        job_id = "watchdog-test"
+        for maximum_runtime, expected_timeout in ((3600, 280), (250, 250)):
+            with self.subTest(maximum_runtime=maximum_runtime):
+                now = 0
+                alarms = []
+
+                def create_timer(delay, callback):
+                    timer = Mock()
+                    timer.start.side_effect = lambda: alarms.append((now + delay, callback))
+                    return timer
+
+                def advance(to):
+                    nonlocal now
+                    while alarms and alarms[0][0] <= to:
+                        now, callback = alarms.pop(0)
+                        callback()
+                    now = to
+
+                def progress_lines():
+                    advance(100)
+                    yield "out_time_us=600000"
+                    advance(180)
+                    process.kill.assert_not_called()
+                    yield "out_time_ms=600000"
+                    advance(expected_timeout - 1)
+                    process.kill.assert_not_called()
+                    advance(expected_timeout)
+
+                process = Mock(stdout=Mock())
+                process.stdout.__iter__ = lambda _: progress_lines()
+                process.poll.return_value = None
+                process.kill.side_effect = lambda: setattr(process.poll, "return_value", -9)
+                process.wait.return_value = -9
+                with patch.dict(jobs, {job_id: {"status": "Processing", "progress": 0}}), patch(
+                    "backend.app.subprocess.Popen", return_value=process
+                ), patch("backend.app.threading.Timer", side_effect=create_timer), patch(
+                    "backend.app.time.monotonic", side_effect=lambda: now
+                ), patch("backend.app.MAX_JOB_TIMEOUT_SECONDS", maximum_runtime):
+                    code, notes = run_ffmpeg(["ffmpeg"], job_id, 1_000_000)
+                    self.assertEqual(jobs[job_id]["progress"], 60)
+                    self.assertEqual(code, -9)
+                    self.assertIn("FFmpeg exceeded its processing time limit.", notes)
+                    process.kill.assert_called_once()
+
     def test_jobs_requires_owner_key(self):
         response = self.client.get("/api/jobs")
         self.assertEqual(response.status_code, 401)

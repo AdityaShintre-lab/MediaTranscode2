@@ -121,6 +121,7 @@ OWNER_KEY_MIN_LENGTH = 48
 UPLOAD_RATE_LIMIT = 4
 UPLOAD_RATE_WINDOW_SECONDS = 600
 MAX_VIDEO_DURATION_SECONDS = env_number("MAX_VIDEO_DURATION_SECONDS", 60 * 60)
+FFMPEG_STALL_TIMEOUT_SECONDS = 180
 MAX_JOB_TIMEOUT_SECONDS = max(300, env_number("MAX_JOB_TIMEOUT_SECONDS", 60 * 60))
 MAX_OWNER_ACTIVE_JOBS = max(1, env_number("MAX_OWNER_ACTIVE_JOBS", 6))
 MEDIA_TOKEN_TTL_SECONDS = 900
@@ -517,20 +518,48 @@ def run_ffmpeg(command, job_id, total_duration):
             text=True, encoding="utf-8", errors="replace", bufsize=1
         )
         active_processes[job_id] = process
-    timeout_seconds = min(MAX_JOB_TIMEOUT_SECONDS, max(180, total_duration / 1_000_000 * 2 + 120))
-    timed_out = threading.Event()
-    def kill_if_timed_out():
-        if process.poll() is None:
-            timed_out.set()
-            process.kill()
-    timer = threading.Timer(timeout_seconds, kill_if_timed_out)
-    timer.daemon = True
-    timer.start()
+    started = time.monotonic()
+    last_progress_at = started
+    latest_media_time = 0
+    watchdog_lock = threading.Lock()
+    finished = False
+    timeout_reason = None
+
+    def schedule_watchdog(delay):
+        watchdog = threading.Timer(delay, check_progress)
+        watchdog.daemon = True
+        watchdog.start()
+        return watchdog
+
+    def check_progress():
+        nonlocal timer, timeout_reason
+        with watchdog_lock:
+            if finished or process.poll() is not None:
+                return
+            now = time.monotonic()
+            runtime_remaining = started + MAX_JOB_TIMEOUT_SECONDS - now
+            stall_remaining = last_progress_at + FFMPEG_STALL_TIMEOUT_SECONDS - now
+            next_check = min(runtime_remaining, stall_remaining)
+            if next_check > 0:
+                timer = schedule_watchdog(next_check)
+                return
+            timeout_reason = "runtime limit" if runtime_remaining <= 0 else "no progress"
+            with suppress(ProcessLookupError):
+                process.kill()
+
+    with watchdog_lock:
+        timer = schedule_watchdog(min(MAX_JOB_TIMEOUT_SECONDS, FFMPEG_STALL_TIMEOUT_SECONDS))
     try:
         for line in process.stdout:
-            if line.startswith("out_time_ms="):
+            if line.startswith(("out_time_us=", "out_time_ms=")):
                 try:
                     current = int(line.split("=", 1)[1])
+                    # FFmpeg reports microseconds in both fields. Repeated timestamps
+                    # from a stalled encoder must not renew its deadline.
+                    with watchdog_lock:
+                        if current > latest_media_time:
+                            latest_media_time = current
+                            last_progress_at = time.monotonic()
                     progress = min(99, int(current / max(total_duration, 1) * 100))
                     with lock:
                         if job_id in jobs:
@@ -541,7 +570,9 @@ def run_ffmpeg(command, job_id, total_duration):
                 notes.append(line.strip())
         code = process.wait()
     finally:
-        timer.cancel()
+        with watchdog_lock:
+            finished = True
+            timer.cancel()
         if process.poll() is None:
             process.kill()
             process.wait()
@@ -549,7 +580,7 @@ def run_ffmpeg(command, job_id, total_duration):
             process.stdout.close()
         with lock:
             active_processes.pop(job_id, None)
-    if timed_out.is_set():
+    if timeout_reason:
         notes.append("FFmpeg exceeded its processing time limit.")
         with lock:
             job = jobs.get(job_id, {})
@@ -558,8 +589,9 @@ def run_ffmpeg(command, job_id, total_duration):
             preset = job.get("preset")
             enhanced = job.get("enhancement_applied", False)
         app.logger.warning(
-            "FFmpeg timed out for job %s (%s, preset %s, enhanced %s) after %.0fs, clip %.1fs, last progress %s%%",
-            job_id, operation, preset, enhanced, timeout_seconds, total_duration / 1_000_000, progress,
+            "FFmpeg timed out for job %s (%s, preset %s, enhanced %s) after %.0fs (%s), clip %.1fs, last progress %s%%",
+            job_id, operation, preset, enhanced, time.monotonic() - started, timeout_reason,
+            total_duration / 1_000_000, progress,
         )
     return code, notes
 
