@@ -92,6 +92,17 @@ select option{background:var(--panel)}
 .progress-track{height:4px;background:#8f9be026;border-radius:8px;overflow:hidden;margin:13px 0}
 .progress-fill{height:100%;border-radius:8px;background:linear-gradient(90deg,var(--violet),var(--orchid) 60%,var(--ember));transition:width .35s}
 .job-link{color:var(--ember);font-size:14px;text-underline-offset:4px}.job-error{color:var(--bad);font-size:14px;margin:10px 0 0}
+.job-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px}
+.queue-right .job-actions{justify-content:flex-end}
+.review-action{background:none;border:0;padding:0;text-decoration:underline;cursor:pointer}
+.review-dialog{width:min(720px,calc(100% - 32px));max-height:calc(100dvh - 32px);padding:clamp(16px,4vw,28px);border:1px solid var(--line-strong);border-radius:20px;background:var(--panel);color:var(--star);overflow:auto}
+.review-dialog::backdrop{background:#03040bcc}
+.review-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.review-header h2{font:550 20px/1.2 var(--text);margin:0}
+.review-header p{overflow-wrap:anywhere;margin:6px 0 0}
+.review-dialog video{width:100%;max-height:54dvh;margin-top:14px;border-radius:12px;background:#000}
+.review-footer{display:flex;justify-content:flex-end;margin-top:16px;padding-top:14px}
+.review-footer button:disabled{cursor:default}
 
 .page-intro{margin:38px 0 26px}.page-intro h2{margin-top:6px}
 .drop-zone{min-height:270px;border:1px dashed #a9a4ff66;border-radius:24px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;text-align:center;padding:24px;cursor:pointer;background:radial-gradient(circle at 50% 42%,#7b5cff30,transparent 55%),#090c20c7}

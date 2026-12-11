@@ -193,6 +193,21 @@
     </div>
   </div>
 
+  <dialog class="review-dialog" id="review-dialog" aria-labelledby="review-heading" aria-describedby="review-details">
+    <header class="review-header">
+      <div>
+        <h2 id="review-heading">Review converted video</h2>
+        <p class="muted" id="review-details"></p>
+      </div>
+      <form method="dialog"><button class="quiet" type="submit" autofocus>Close</button></form>
+    </header>
+    <p class="muted" id="review-status" role="status"></p>
+    <video id="review-video" aria-label="Converted video" controls playsinline preload="metadata" hidden></video>
+    <footer class="review-footer">
+      <button class="primary" id="review-download" type="button" disabled>Download MP4</button>
+    </footer>
+  </dialog>
+
   <div class="toast" id="toast" role="status"></div>
   <button class="sound-toggle" id="sound-toggle" type="button" aria-pressed="false">Sound off</button>
 

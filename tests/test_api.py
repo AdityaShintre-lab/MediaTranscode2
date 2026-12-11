@@ -426,6 +426,32 @@ class MediaTranscodeAPITests(unittest.TestCase):
         response = self.client.get("/api/jobs", query_string={"owner_key": self.owner_key})
         self.assertEqual(response.status_code, 401)
 
+    def test_review_uses_private_converted_file_and_preserves_download(self):
+        job_id = "review-output"
+        headers = {"X-Owner-Key": self.owner_key}
+        job = {
+            "owner_hash": owner_key_hash(self.owner_key),
+            "status": "Done",
+            "output": "converted.mp4",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            output = folder / job["output"]
+            output.write_bytes(b"converted video")
+            with patch("backend.app.CONVERTED", folder), patch.dict(jobs, {job_id: job}):
+                with self.client.get(f"/api/preview/{job_id}", headers=headers) as response:
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.data, b"converted video")
+                    self.assertEqual(response.mimetype, "video/mp4")
+                    self.assertTrue(response.headers["Content-Disposition"].startswith("inline"))
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                with self.client.get(f"/api/download/{job_id}", headers=headers) as response:
+                    self.assertTrue(response.headers["Content-Disposition"].startswith("attachment"))
+                wrong_owner = self.client.get(f"/api/preview/{job_id}", headers={"X-Owner-Key": "b" * OWNER_KEY_MIN_LENGTH})
+                self.assertEqual(wrong_owner.status_code, 404)
+                output.unlink()
+                self.assertEqual(self.client.get(f"/api/preview/{job_id}", headers=headers).status_code, 404)
+
     def test_cors_preflight_allows_owner_header(self):
         response = self.client.options(
             "/api/jobs",
