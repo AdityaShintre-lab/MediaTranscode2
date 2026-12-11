@@ -170,8 +170,17 @@
                 <div class="form-note">Light, Balanced, and Strong keep the source resolution. Target file size can reduce it if needed.</div>
               </div>
             </div>
+            <div class="form-card">
+              <label for="video-encoder">Processing</label>
+              <select id="video-encoder">
+                <option value="auto" selected>Automatic H.264 · Browser first</option>
+                <option value="server">H.264 · Server only</option>
+                <option value="av1">AV1 · Experimental browser export</option>
+              </select>
+              <p class="form-note">Automatic tries your device first for supported clips up to 100 MB, then uploads to the server if needed. Upscaling runs on the server. AV1 requires browser support.</p>
+            </div>
             <div class="form-footer"><span class="muted">Your original file stays unchanged.</span><button class="primary" id="upload-button" type="submit">Start conversion</button></div>
-            <progress id="upload-progress" class="upload-progress" max="100" value="0" hidden></progress><button id="cancel-upload" class="delete-video" type="button" hidden>Cancel upload</button><p class="form-message" id="form-message" role="status"></p>
+            <progress id="upload-progress" class="upload-progress" max="100" value="0" hidden></progress><button id="cancel-upload" class="delete-video" type="button" hidden>Cancel</button><p class="form-message" id="form-message" role="status"></p>
           </form>
         </section>
 

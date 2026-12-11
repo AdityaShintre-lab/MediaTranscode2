@@ -59,6 +59,7 @@ CLEANUP_AFTER_HOURS = env_number("CLEANUP_AFTER_HOURS", 0, float)
 # Windows can map these to the wrong type in its registry, which makes browsers
 # refuse JavaScript modules and fonts. Set them explicitly.
 mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/javascript", ".mjs")
 mimetypes.add_type("video/mp4", ".mp4")
 mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("font/woff2", ".woff2")
@@ -290,6 +291,7 @@ def video_info(path):
 
 
 COMPRESSION_MEMORY_PROFILE = os.environ.get("COMPRESSION_MEMORY_PROFILE", "1") != "0"
+CONVERSION_MEMORY_PROFILE = os.environ.get("CONVERSION_MEMORY_PROFILE", "1") != "0"
 
 
 def require_supported_compression_size(info):
@@ -499,6 +501,14 @@ def run_ffmpeg(command, job_id, total_duration):
             active_processes.pop(job_id, None)
     if timed_out.is_set():
         notes.append("FFmpeg exceeded its processing time limit.")
+        with lock:
+            job = jobs.get(job_id, {})
+            progress = job.get("progress", 0)
+            operation = job.get("operation", "convert")
+        app.logger.warning(
+            "FFmpeg timed out for job %s (%s) after %.0fs, clip %.1fs, last progress %s%%",
+            job_id, operation, timeout_seconds, total_duration / 1_000_000, progress,
+        )
     return code, notes
 
 
@@ -512,6 +522,13 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         if is_cancelled(job_id):
             raise JobCancelled()
         video_filters = PRESETS[preset][1] if operation == "convert" else None
+        if operation == "convert" and CONVERSION_MEMORY_PROFILE:
+            width, height = info["width"], info["height"]
+            if max(width, height) > 4096 or width * height > 4096 * 2160:
+                raise JobError("This video exceeds the server's 4K input limit. Reduce the source resolution and try again.")
+            target_height = PRESET_BOXES[preset][1]
+            if width * target_height > 4096 * height:
+                video_filters = f"scale=4096:{target_height}:force_original_aspect_ratio=decrease:force_divisible_by=2"
         enhancement_applied = False
         compression_settings = {"light": ("24", "veryfast"), "balanced": ("28", "veryfast"), "strong": ("32", "veryfast")}
         target_video_bitrate = None
@@ -560,7 +577,8 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-protocol_whitelist", "file", "-f", input_demuxer(source),
         ]
-        if operation == "compress" and COMPRESSION_MEMORY_PROFILE:
+        limit_memory = COMPRESSION_MEMORY_PROFILE if operation == "compress" else CONVERSION_MEMORY_PROFILE
+        if limit_memory:
             command_prefix += ["-threads", "1", "-filter_threads", "1"]
         command_prefix += ["-i", str(source)]
         if operation == "compress" and (
@@ -581,7 +599,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         encoder_attempts = []
         memory_args = (
             ["-threads", "1", "-x264-params", "rc-lookahead=4:sync-lookahead=0:ref=1"]
-            if COMPRESSION_MEMORY_PROFILE else []
+            if limit_memory else []
         )
         if operation == "compress":
             if target_video_bitrate is not None:
@@ -604,7 +622,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 ]))
             encoder_attempts.append(("libx264", filter_args + audio_args + [
                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18",
-            ]))
+            ] + memory_args))
 
         last_notes = deque(maxlen=8)
         for index, (encoder_name, encoder_args) in enumerate(encoder_attempts):
@@ -656,7 +674,9 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             )
             if code == CANCELLED or is_cancelled(job_id):
                 raise JobCancelled()
-            if code != 0 and "FFmpeg exceeded its processing time limit." not in notes and any(
+            if "FFmpeg exceeded its processing time limit." in notes:
+                raise JobError("The server ran out of time on the second attempt to fit this file size. Try a larger target or a shorter clip.")
+            if code != 0 and any(
                 line.endswith("Resource temporarily unavailable") for line in notes
             ):
                 raise RetryableJobError(RETRY_ERROR)

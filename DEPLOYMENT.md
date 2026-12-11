@@ -48,6 +48,7 @@ language, set **Health Check Path** to `/api/health`, and add the environment va
 | `SERVE_FRONTEND` | `0` | Set by `render.yaml` | API only; the frontend is on Vercel. |
 | `MAX_CONCURRENT_JOBS` | `1` | Set by `render.yaml` | How many FFmpeg conversions run at once. Others wait as "Queued". |
 | `COMPRESSION_MEMORY_PROFILE` | `1` | Low-memory source-resolution compression up to 1920×1080 (either orientation). Set `0` only after testing a higher-memory instance. |
+| `CONVERSION_MEMORY_PROFILE` | `1` | Limit FFmpeg conversion threads and encoder buffering. Accepts inputs up to 4K in either orientation. Set `0` only after testing a higher-memory instance. |
 | `MAX_ACTIVE_JOBS` | `20` | Default | Maximum queued + processing jobs across all visitors. |
 | `MAX_VIDEO_DURATION_SECONDS` | `3600` | Default | Maximum accepted video duration (one hour). |
 | `TRUST_PROXY` | `1` | Set by `render.yaml` | Trust one reverse-proxy hop so per-IP upload limits use the client IP on Render. |
@@ -144,6 +145,17 @@ Profile. The upload queue and downloads are still owned by the browser tab.
    in Profile, and that signing out leaves the current tab's guest jobs accessible.
 
 When either required environment value is missing, Profile stays in guest mode.
+
+## Browser conversion
+
+Single-resolution conversion and target-size compression can run in a WebCodecs worker
+for supported files up to 100 MB and 10 minutes. Automatic H.264 falls back to the server.
+AV1 is an experimental browser-only MP4 export and needs browser playback and encoding
+support. Browser output is held in the tab and should be downloaded before reloading.
+
+The lazy-loaded browser bundle uses unmodified Mediabunny 1.66.7 modules. The upstream
+source is in the [pinned package](https://www.npmjs.com/package/mediabunny/v/1.66.7),
+and the license is shipped beside the bundle at `frontend/vendor/MEDIABUNNY-LICENSE.txt`.
 
 ## Security boundaries and remaining limitations
 

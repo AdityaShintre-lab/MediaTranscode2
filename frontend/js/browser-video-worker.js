@@ -1,0 +1,102 @@
+import {
+  BlobSource, BufferTarget, Conversion, Input, MATROSKA, MP4, Mp4OutputFormat,
+  Output, QTFF, QUALITY_HIGH,
+} from "../vendor/mediabunny-1.66.7.min.mjs";
+
+self.onmessage = async ({ data: { file, preset, codec, cap, maxBytes } }) => {
+  const input = new Input({ source: new BlobSource(file), formats: [MP4, QTFF, MATROSKA] });
+  try {
+    if (!self.VideoEncoder || !self.VideoDecoder) throw new Error("WebCodecs is unavailable.");
+    const track = await input.getPrimaryVideoTrack();
+    if (!track) throw new Error("No video track found.");
+    const [width, height, duration, color, audio, inputCodec] = await Promise.all([
+      track.getDisplayWidth(), track.getDisplayHeight(), input.computeDuration(),
+      track.getColorSpace(), input.getPrimaryAudioTrack(), track.getCodec(),
+    ]);
+    if (duration <= 0 || duration > 600 || Math.max(width, height) > 1920 ||
+        Math.min(width, height) > 1080 || ["pq", "hlg"].includes(color.transfer)) {
+      throw new Error("This video needs server processing.");
+    }
+
+    const video = {
+      codec, fit: "contain",
+      hardwareAcceleration: codec === "av1" ? "no-preference" : "prefer-hardware",
+    };
+    const audioOptions = { codec: "aac" };
+    const keepOriginalStreams = cap && file.size <= cap && inputCodec === codec &&
+      (!audio || await audio.getCodec() === "aac");
+    if (cap && !keepOriginalStreams) {
+      const rate = Math.floor((cap * 0.90 - 24576) * 8 / duration);
+      const sourceAudioRate = audio && await audio.getCodec() === "aac"
+        ? Math.ceil((await audio.computePacketStats(200)).averageBitrate * 1.1) : 0;
+      const copyAudio = sourceAudioRate > 0 && sourceAudioRate <= rate * 0.5;
+      const audioRate = copyAudio ? sourceAudioRate :
+        audio ? Math.min(128000, Math.max(16000, Math.floor(rate / 5))) : 0;
+      const videoRate = rate - audioRate;
+      if (videoRate < 10000) throw new Error("This file size needs server processing.");
+      video.bitrate = Math.min(videoRate, 8000000);
+      video.forceTranscode = true;
+      if (audioRate && !copyAudio) {
+        audioOptions.bitrate = audioRate;
+        audioOptions.forceTranscode = true;
+        if (audioRate < 48000) {
+          audioOptions.numberOfChannels = 1;
+          audioOptions.sampleRate = audioRate < 24000 ? 16000 : 24000;
+        }
+      }
+      const limits = [[30000, 256, 144, 8], [65000, 426, 240, 12], [150000, 640, 360, 15], [300000, 854, 480, 24]];
+      const limit = limits.find(([threshold]) => videoRate < threshold);
+      if (limit) {
+        const [, longEdge, shortEdge, fps] = limit;
+        const scale = Math.min(1, longEdge / Math.max(width, height), shortEdge / Math.min(width, height));
+        video.width = Math.max(2, Math.round(width * scale / 2) * 2);
+        video.height = Math.max(2, Math.round(height * scale / 2) * 2);
+        if ((await track.computePacketStats(200)).averagePacketRate > fps) video.frameRate = fps;
+      }
+    } else if (!cap) {
+      const outputHeight = Number.parseInt(preset, 10);
+      const outputWidth = Math.max(2, Math.round(width * outputHeight / height / 2) * 2);
+      if (outputHeight > height || outputWidth > 1920 || (outputHeight * outputWidth) > 1920 * 1080) {
+        throw new Error("This output size needs server processing.");
+      }
+      if (outputHeight !== height || outputWidth !== width || inputCodec !== codec) {
+        video.width = outputWidth;
+        video.height = outputHeight;
+        video.bitrate = QUALITY_HIGH;
+      }
+    }
+
+    const target = new BufferTarget();
+    target.on("write", ({ end }) => {
+      if (end > maxBytes) throw new Error("This output exceeds the browser size limit.");
+    });
+    const output = new Output({ format: new Mp4OutputFormat({ fastStart: false }), target });
+    const conversion = await Conversion.init({
+      input, output, tracks: "primary", video, audio: audioOptions,
+    });
+    const discarded = conversion.discardedTracks.find(item => item.track === track || item.track === audio);
+    if (!conversion.isValid || discarded) {
+      throw new Error(discarded?.reason || "This browser cannot convert all the required tracks.");
+    }
+    let lastProgress = 0;
+    conversion.onProgress = value => {
+      const progress = Math.min(99, Math.round(value * 100));
+      if (progress > lastProgress) {
+        lastProgress = progress;
+        self.postMessage({ progress });
+      }
+    };
+    await conversion.execute();
+    const buffer = target.buffer;
+    if (!buffer?.byteLength || buffer.byteLength > maxBytes || (cap && buffer.byteLength > cap)) {
+      throw new Error("Browser output could not meet the requested file size.");
+    }
+    self.postMessage({
+      buffer, duration, width: video.width ?? width, height: video.height ?? height,
+    }, [buffer]);
+  } catch (error) {
+    self.postMessage({ error: error.message });
+  } finally {
+    input.dispose();
+  }
+};
