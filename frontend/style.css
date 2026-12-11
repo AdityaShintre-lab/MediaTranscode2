@@ -94,6 +94,7 @@ select option{background:var(--panel)}
 .video-meta{font-size:13.5px;color:var(--haze)}
 .status{display:inline-block;border-radius:20px;padding:3px 11px;font-size:13px;background:#8fe0c41f;color:var(--good)}
 .status.Queued{color:var(--ember);background:#f0c7831f}.status.Processing{color:var(--ion);background:#7fb0ff24}.status.Failed{color:var(--bad);background:#ff9c9c1f}
+.status.Cancelled{color:var(--haze);background:#8f9be01f}
 .progress-track{height:4px;background:#8f9be026;border-radius:8px;overflow:hidden;margin:13px 0}
 .progress-fill{height:100%;border-radius:8px;background:linear-gradient(90deg,var(--violet),var(--orchid) 60%,var(--ember));transition:width .35s}
 .job-link{color:var(--ember);font-size:14px;text-underline-offset:4px}.job-error{color:var(--bad);font-size:14px;margin:10px 0 0}

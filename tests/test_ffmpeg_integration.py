@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -6,7 +7,7 @@ import tempfile
 import time
 import unittest
 
-from backend.app import app, CONVERTED, UPLOADS, OWNER_KEY_MIN_LENGTH
+from backend.app import app, CONVERTED, UPLOADS, OWNER_KEY_MIN_LENGTH, lock, upload_attempts
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is required for integration tests")
@@ -37,6 +38,8 @@ class FFmpegIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
         self.owner = "c" * OWNER_KEY_MIN_LENGTH
+        with lock:
+            upload_attempts.clear()
 
     def run_upload(self, extra):
         data = {
@@ -73,6 +76,13 @@ class FFmpegIntegrationTests(unittest.TestCase):
                 if extra.get("verify_streams"):
                     self.assertEqual(latest[job_id]["encoder"], "copy")
                     self.assertEqual(self.stream_hashes(output), extra["verify_streams"])
+                if extra.get("verify_cap_bytes"):
+                    self.assertLessEqual(output.stat().st_size, extra["verify_cap_bytes"])
+                    streams = json.loads(subprocess.check_output(
+                        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name",
+                         "-of", "json", output], timeout=30,
+                    ))["streams"]
+                    self.assertIn({"codec_name": "aac", "codec_type": "audio"}, streams)
             cleanup_deadline = time.time() + 3
             while (UPLOADS / source_name).exists() and time.time() < cleanup_deadline:
                 time.sleep(0.1)
@@ -134,6 +144,14 @@ class FFmpegIntegrationTests(unittest.TestCase):
 
     def test_balanced_compression_creates_mp4(self):
         self.run_upload({"operation": "compress", "preset": "480p", "compression": "balanced"})
+
+    def test_target_compression_accepts_fractional_megabytes_and_keeps_audio(self):
+        self.run_upload({
+            "operation": "compress",
+            "compression": "target",
+            "target_size_mb": "0.06",
+            "verify_cap_bytes": 60_000,
+        })
 
 
 if __name__ == "__main__":

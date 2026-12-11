@@ -477,6 +477,16 @@ class MediaTranscodeAPITests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("Only MP4", response.json["error"])
 
+    def test_upload_checks_temporary_disk_space_before_saving(self):
+        with patch("backend.app.shutil.disk_usage") as disk_usage, patch("backend.app.video_info") as probe:
+            disk_usage.return_value.free = 0
+            response = self.client.post(
+                "/api/upload",
+                data={"owner_key": self.owner_key, "video": (io.BytesIO(b"1234"), "clip.mp4")},
+            )
+        self.assertEqual(response.status_code, 507)
+        probe.assert_not_called()
+
     def test_upload_limit_counts_file_bytes_separately_from_multipart_fields(self):
         with patch("backend.app.MAX_UPLOAD_BYTES", 4), patch(
             "backend.app.video_info", side_effect=ValueError("test fixture")

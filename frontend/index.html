@@ -142,7 +142,7 @@
 
         <section class="page active-page" id="library-page">
           <div class="welcome-row"><div><h2>Your media, in one place.</h2><p>Manage your clips and keep every conversion moving.</p></div><div class="storage-pill">750 MB <span>max file size</span></div></div>
-          <div class="toolbar"><label class="search"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg><input id="search" type="search" placeholder="Search your videos" aria-label="Search your videos"></label><select id="status-filter" aria-label="Filter by status"><option value="All">All statuses</option><option>Queued</option><option>Processing</option><option>Done</option><option>Failed</option></select></div>
+          <div class="toolbar"><label class="search"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg><input id="search" type="search" placeholder="Search your videos" aria-label="Search your videos"></label><select id="status-filter" aria-label="Filter by status"><option value="All">All statuses</option><option>Queued</option><option>Processing</option><option>Done</option><option>Failed</option><option>Cancelled</option></select></div>
           <div class="section-heading"><div><h3>Recent clips</h3><p>Your uploaded and converted videos</p></div><span class="muted" id="clip-total">0 clips</span></div>
           <div class="video-grid" id="video-grid"><div class="empty-state"><svg class="empty-icon" aria-hidden="true"><use href="#i-library"/></svg><h3>Your library is waiting</h3><p>Upload a video to start your first conversion.</p><button class="primary" data-go="upload">Upload a clip</button></div></div>
         </section>
@@ -160,14 +160,14 @@
               <select id="operation"><option value="convert" selected>Convert video · Change resolution</option><option value="compress">Compress video · Reduce file size</option></select>
               <div id="conversion-controls">
                 <label style="display:block;margin-top:16px">Output qualities (select multiple)</label><div class="quality-options"><label><input type="checkbox" name="quality" value="1080p"> 1080p · Full HD</label><label><input type="checkbox" name="quality" value="720p" checked> 720p · HD</label><label><input type="checkbox" name="quality" value="480p"> 480p · Standard</label></div>
-                <label class="enhance-option" for="enhance-sharpness"><input type="checkbox" id="enhance-sharpness"><span><strong>Enhance sharpness when upscaling</strong><small>For upscaling: Lanczos resizing, temporal noise reduction, controlled edge sharpening, and subtle contrast, brightness and colour recovery. Takes longer to process.</small></span>
+                <label class="enhance-option" for="enhance-sharpness"><input type="checkbox" id="enhance-sharpness"><span><strong>Enhance sharpness when upscaling</strong><small>For upscaling: Lanczos resizing, temporal noise reduction, controlled edge sharpening, and subtle contrast, brightness and colour recovery. Takes longer to process.</small></span></label>
                 <div class="form-note">Your video will be converted to MP4 format.</div>
               </div>
               <div id="compression-controls" hidden>
                 <label for="compression" style="display:block;margin-top:16px">Compression level</label>
                 <select id="compression"><option value="light">Light · Keep more quality</option><option value="balanced" selected>Balanced · Recommended</option><option value="strong">Strong · Smaller file</option><option value="target">Target file size · Verified limit</option></select>
-                <div id="target-size-field" hidden style="margin-top:14px"><label for="target-size-mb">Maximum output (MB)</label><input id="target-size-mb" type="number" min="1" max="500" step="1" value="50" style="display:block;width:100%;margin-top:8px;padding:12px;border-radius:10px;border:1px solid var(--line);background:#0c1026;color:var(--star)"><small class="form-note">The finished file is checked against this limit. If it cannot fit, choose a larger size or convert to a lower resolution first.</small></div>
-                <div class="form-note">Compression keeps the source resolution and re-encodes to MP4. Smaller files may lose visual quality.</div>
+                <div id="target-size-field" hidden style="margin-top:14px"><label for="target-size-mb">Maximum output (MB)</label><input id="target-size-mb" type="number" min="0.03" max="500" step="0.01" value="50" style="display:block;width:100%;margin-top:8px;padding:12px;border-radius:10px;border:1px solid var(--line);background:#0c1026;color:var(--star)"><small class="form-note">The finished file is checked against this limit. Smaller targets can reduce resolution, frame rate, and audio quality.</small></div>
+                <div class="form-note">Light, Balanced, and Strong keep the source resolution. Target file size can reduce it if needed.</div>
               </div>
             </div>
             <div class="form-footer"><span class="muted">Your original file stays unchanged.</span><button class="primary" id="upload-button" type="submit">Start conversion</button></div>

@@ -12,7 +12,9 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, localcontext
 from collections import deque, defaultdict
+from contextlib import suppress
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from flask import Flask, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
@@ -68,6 +70,7 @@ if os.environ.get("TRUST_PROXY", "0") == "1":
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 MAX_UPLOAD_MB = 750
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+MIN_UPLOAD_DISK_HEADROOM = 100 * 1024 * 1024
 # Let a file exactly at the limit fit alongside the multipart headers and form fields.
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES + 64 * 1024
 register_auth(app)
@@ -301,15 +304,40 @@ def target_limit_bytes(size_mb):
         return int(Decimal(str(size_mb)) * 1_000_000)
 
 
-def target_bitrate(limit, info):
+def target_bitrates(limit, info):
     duration = info.get("duration_exact", info["duration"])
     if duration <= 0:
         raise JobError("Could not read video duration to calculate target-size compression.")
-    rate = int((int(limit * 0.97) - 24_576) * 8 / duration)
-    rate -= 128_000 if info.get("has_audio", True) else 0
-    if rate < 102_000:
+    # Leave room for MP4 metadata and reserve only a share of tight budgets for audio.
+    total_rate = int((limit * 97 // 100 - 24_576) * 8 / duration)
+    audio_rate = min(128_000, max(16_000, total_rate // 5)) if info.get("has_audio", True) else 0
+    video_rate = total_rate - audio_rate
+    if video_rate < 10_000:
         raise JobError("The target size is too small for this video duration. Choose a larger target size.")
-    return rate
+    return video_rate, audio_rate
+
+
+def target_media_args(video_rate, audio_rate, info, filter_args):
+    args = ["-c:a", "aac", "-b:a", str(audio_rate)] if audio_rate else []
+    if 0 < audio_rate < 48_000:
+        # A lower sample rate and mono keep dialogue audible with a small audio budget.
+        args += ["-ac", "1", "-ar", "16000" if audio_rate < 24_000 else "24000"]
+
+    for threshold, width, height, fps in (
+        (30_000, 256, 144, 8),
+        (65_000, 426, 240, 12),
+        (150_000, 640, 360, 15),
+        (300_000, 854, 480, 24),
+    ):
+        if video_rate < threshold:
+            if info["height"] > info["width"]:
+                width, height = height, width
+            scale = (
+                f"scale='min(iw,{width})':'min(ih,{height})'"
+                ":force_original_aspect_ratio=decrease:force_divisible_by=2"
+            )
+            return args + ["-vf", scale, "-fpsmax", str(fps)]
+    return args + filter_args
 
 
 def target_encoder_args(rate, preset):
@@ -320,18 +348,22 @@ def target_encoder_args(rate, preset):
     ]
 
 
-def ffmpeg_has_filters(*filter_names):
-    """Return whether this FFmpeg build provides every requested video filter."""
+@lru_cache(maxsize=1)
+def available_ffmpeg_filters():
     result = subprocess.run(
         ["ffmpeg", "-hide_banner", "-filters"],
         capture_output=True, text=True, check=True
     )
     available = set()
-    for line in (result.stdout + "\\n" + result.stderr).splitlines():
+    for line in (result.stdout + "\n" + result.stderr).splitlines():
         parts = line.split()
         if len(parts) >= 2 and len(parts[0]) == 3:
             available.add(parts[1])
-    return all(name in available for name in filter_names)
+    return frozenset(available)
+
+
+def ffmpeg_has_filters(*filter_names):
+    return available_ffmpeg_filters().issuperset(filter_names)
 
 
 def enhanced_output_size(width, height, preset):
@@ -492,7 +524,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 if not target_size_mb or target_size_mb <= 0:
                     raise JobError("Enter a target file size greater than zero.")
                 target_cap = target_limit_bytes(target_size_mb)
-                target_video_bitrate = target_bitrate(target_cap, info)
+                target_video_bitrate, target_audio_bitrate = target_bitrates(target_cap, info)
                 crf, encode_preset = None, "superfast"
             else:
                 raise JobError("Choose a valid compression mode.")
@@ -542,7 +574,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             "-movflags", "+faststart",
             "-progress", "pipe:1", "-nostats", str(output)
         ]
-        total = info["duration"] * 1_000_000
+        total = info.get("duration_exact", info["duration"]) * 1_000_000
 
         # Native Windows builds may have Intel Quick Sync. Try it first, but always
         # retry with the portable CPU encoder if the driver/device is unavailable.
@@ -552,11 +584,13 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             if COMPRESSION_MEMORY_PROFILE else []
         )
         if operation == "compress":
-            if target_video_bitrate:
+            if target_video_bitrate is not None:
                 encoder_args = target_encoder_args(target_video_bitrate, encode_preset)
+                media_args = target_media_args(target_video_bitrate, target_audio_bitrate, info, filter_args)
             else:
                 encoder_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", encode_preset, "-crf", crf]
-            encoder_attempts.append(("libx264", filter_args + audio_args + encoder_args + memory_args))
+                media_args = filter_args + audio_args
+            encoder_attempts.append(("libx264", media_args + encoder_args + memory_args))
         else:
             # When the requested height already matches, copying the compatible video
             # avoids both encoder work and another lossy compression pass.
@@ -607,18 +641,17 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 jobs[job_id]["encoder_fallback"] = True
 
         if target_cap is not None and output.is_file() and output.stat().st_size > target_cap:
-            retry_rate = min(
-                int(target_video_bitrate * 0.92),
-                int(target_video_bitrate * target_cap * 0.92 / output.stat().st_size),
-            )
-            if retry_rate < 102_000:
-                raise JobError("Could not fit this video under the target. Choose a larger size.")
-            if is_cancelled(job_id):
-                raise JobCancelled()
+            retry_budget = target_cap * target_cap * 92 // (output.stat().st_size * 100)
+            retry_video_rate, retry_audio_rate = target_bitrates(retry_budget, info)
+            with lock:
+                job = jobs.get(job_id)
+                if not job or job["status"] != "Processing":
+                    raise JobCancelled()
+                job["progress"] = 0
             output.unlink(missing_ok=True)
             code, notes = run_ffmpeg(
-                command_prefix + filter_args + audio_args
-                + target_encoder_args(retry_rate, encode_preset) + memory_args + command_suffix,
+                command_prefix + target_media_args(retry_video_rate, retry_audio_rate, info, filter_args)
+                + target_encoder_args(retry_video_rate, encode_preset) + memory_args + command_suffix,
                 job_id, total,
             )
             if code == CANCELLED or is_cancelled(job_id):
@@ -787,6 +820,14 @@ def upload():
         active_count = sum(1 for job in jobs.values() if job["status"] in ("Queued", "Processing"))
     if active_count >= MAX_ACTIVE_JOBS:
         return jsonify(error="The conversion queue is full right now. Please wait for a job to finish and try again."), 429
+    body_bytes = request.content_length
+    if body_bytes is not None:
+        if body_bytes > app.config["MAX_CONTENT_LENGTH"]:
+            raise RequestEntityTooLarge()
+        # Reserve room for both the multipart spool and the saved upload.
+        with suppress(OSError):
+            if shutil.disk_usage(UPLOADS).free < 2 * body_bytes + MIN_UPLOAD_DISK_HEADROOM:
+                return jsonify(error="The server is low on temporary space. Please try again shortly."), 507
     video = request.files.get("video")
     preset = request.form.get("preset", "720p")
     selected_presets = [p for p in request.form.get("presets", "").split(",") if p]
@@ -817,8 +858,8 @@ def upload():
         return jsonify(error="Choose a valid operation."), 400
     if operation == "compress" and compression not in ("light", "balanced", "strong", "target"):
         return jsonify(error="Choose a valid compression profile."), 400
-    if operation == "compress" and compression == "target" and not (1 <= target_size_mb <= 500):
-        return jsonify(error="Target size must be between 1 MB and 500 MB."), 400
+    if operation == "compress" and compression == "target" and not (Decimal("0.03") <= target_size_mb <= 500):
+        return jsonify(error="Target size must be between 0.03 MB and 500 MB."), 400
     extension = Path(video.filename).suffix.lower()
     if extension not in ALLOWED:
         return jsonify(error="Only MP4, MOV and MKV files are supported."), 400
@@ -861,7 +902,7 @@ def upload():
 
     if operation == "compress" and compression == "target":
         try:
-            target_bitrate(target_limit_bytes(target_size_mb), details)
+            target_bitrates(target_limit_bytes(target_size_mb), details)
         except JobError as error:
             original_source.unlink(missing_ok=True)
             return jsonify(error=str(error)), 400
@@ -978,10 +1019,22 @@ def cancel_job(job_id):
         process = active_processes.get(job_id)
         job["status"] = "Cancelled"
         job["progress"] = 0
-    if process and process.poll() is None:
-        process.terminate()
-    for path in CONVERTED.glob(f"{job_id}_*"):
-        path.unlink(missing_ok=True)
+    if process:
+        if process.poll() is None:
+            with suppress(OSError):
+                process.terminate()
+
+            def force_stop():
+                if process.poll() is None:
+                    with suppress(OSError):
+                        process.kill()
+
+            timer = threading.Timer(5.0, force_stop)
+            timer.daemon = True
+            timer.start()
+    else:
+        for path in CONVERTED.glob(f"{job_id}_*"):
+            path.unlink(missing_ok=True)
     return jsonify(message="Job cancelled.", id=job_id)
 
 
@@ -1001,13 +1054,15 @@ def delete_job(job_id):
         created.pop(job_id, None)
         drop_retry_source_locked(job_id)
         output_name = job.get("output", "")
+        worker_has_output = job_id in active_processes
 
     # The worker owns the source reference until it exits, even if this record is deleted.
     if output_name:
         (CONVERTED / Path(output_name).name).unlink(missing_ok=True)
-    for path in CONVERTED.glob(f"{job_id}_*"):
-        if path.is_file():
-            path.unlink(missing_ok=True)
+    if not worker_has_output:
+        for path in CONVERTED.glob(f"{job_id}_*"):
+            if path.is_file():
+                path.unlink(missing_ok=True)
 
     return jsonify(message="Video deleted successfully.", id=job_id)
 
@@ -1052,4 +1107,4 @@ def unexpected_error(error):
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=8000, debug=True)
+    app.run(host="127.0.0.1", port=8000, debug=os.environ.get("FLASK_DEBUG") == "1")
