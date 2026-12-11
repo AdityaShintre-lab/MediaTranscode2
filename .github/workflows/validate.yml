@@ -27,8 +27,13 @@ jobs:
       - name: Install backend requirements
         run: pip install -r requirements.txt
       - name: Check Python syntax
-        run: python -m py_compile backend/app.py
+        run: python -m py_compile backend/app.py backend/auth.py
       - name: Run API smoke tests
         run: python -m unittest discover -s tests -v
       - name: Check JavaScript syntax
-        run: node --input-type=module --check < frontend/script.js
+        run: |
+          node --check frontend/config.js
+          node --input-type=module --check < frontend/script.js
+          for module in frontend/js/*.js; do
+            node --input-type=module --check < "$module" || exit 1
+          done
