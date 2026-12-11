@@ -20,7 +20,7 @@ needs two things this repository now provides: the frontend must know the backen
 | **Restarts kill running work** | A deploy or restart stops any conversion in progress and empties the in-memory job list. The frontend marks such jobs as failed so they don't spin forever. |
 | **FFmpeg** | Not installed by default on Render's Python runtime, which is why this project deploys with a `Dockerfile` that installs it. |
 | **CPU and memory** | Transcoding is heavy. Small and free instances are slow and can run out of memory on large 1080p files. Watch the service's Metrics tab and move to a bigger plan if conversions fail or crawl. |
-| **Large uploads** | I could not confirm Render's request-size and timeout limits from its documentation. Test a file close to 500 MB on your actual plan before relying on it. While uploading, the server needs scratch space of roughly 1 to 1.5 times the file size twice over (upload buffer plus the saved copy), plus the converted output. |
+| **Large uploads** | The upload limit is 750 MB. While receiving a large file, the server may need about twice the input size in scratch space for the multipart buffer and saved copy, plus space for queued uploads and converted outputs. |
 | **One worker** | Job progress lives in the memory of one process. The Dockerfile therefore runs a single gunicorn worker with 8 threads. Do not raise `--workers` or scale to several instances without moving job state to a database or queue. |
 
 ## 1. Deploy the backend on Render

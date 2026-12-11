@@ -28,7 +28,7 @@ ffmpeg -f lavfi -i 'testsrc2=size=1920x1080:rate=24' -t 2 -c:v libx264 -pix_fmt 
 
 ## Features
 
-- MP4, MOV and MKV upload (maximum 500 MB)
+- MP4, MOV and MKV upload (maximum 750 MB)
 - Convert to 1080p, 720p and 480p MP4 (select more than one quality in a single upload)
 - Video compression profiles (Light, Balanced, Strong) and approximate target-size mode
 - Source/output file-size comparison

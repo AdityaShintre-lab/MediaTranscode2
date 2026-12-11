@@ -15,7 +15,7 @@ from collections import deque, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from flask import Flask, jsonify, request, send_file, send_from_directory
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 if __package__:
@@ -66,7 +66,10 @@ app = Flask(__name__)
 if os.environ.get("TRUST_PROXY", "0") == "1":
     # Render's proxy sets the forwarded headers; trust one hop only in hosted deployment.
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
-app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
+MAX_UPLOAD_MB = 750
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+# Let a file exactly at the limit fit alongside the multipart headers and form fields.
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES + 64 * 1024
 register_auth(app)
 
 jobs = {}
@@ -819,6 +822,9 @@ def upload():
     extension = Path(video.filename).suffix.lower()
     if extension not in ALLOWED:
         return jsonify(error="Only MP4, MOV and MKV files are supported."), 400
+    if video.stream.seek(0, os.SEEK_END) > MAX_UPLOAD_BYTES:
+        raise RequestEntityTooLarge()
+    video.stream.seek(0)
 
     upload_id = uuid.uuid4().hex[:10]
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(video.filename).name)
@@ -1024,7 +1030,7 @@ def download(job_id, as_attachment=True):
 
 @app.errorhandler(413)
 def too_large(_error):
-    return jsonify(error="File is larger than the 500 MB limit."), 413
+    return jsonify(error=f"File is larger than the {MAX_UPLOAD_MB} MB limit."), 413
 
 
 # Every error leaves the API as JSON, never as an HTML page, so the frontend can always read it.
