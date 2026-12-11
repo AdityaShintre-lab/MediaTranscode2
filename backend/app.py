@@ -93,7 +93,7 @@ class JobError(Exception):
 
 
 class RetryableJobError(JobError):
-    """An explicitly identified temporary processor or operating-system failure."""
+    """A failed encode that can be attempted once more from the original upload."""
 
 
 @dataclass(frozen=True)
@@ -107,7 +107,7 @@ class RetrySource:
 
 RETRY_TTL_SECONDS = 600
 MAX_RETRY_JOBS = 8
-MAX_RETRY_BYTES = 500 * 1024 * 1024
+MAX_RETRY_BYTES = MAX_UPLOAD_BYTES
 TEMPORARY_ERRNOS = {errno.EAGAIN, errno.EBUSY, errno.EINTR, errno.ETIMEDOUT}
 RETRY_ERROR = "The video processor was temporarily unavailable."
 CANCELLED = -999
@@ -645,7 +645,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                     jobs[job_id]["encoder"] = encoder_name
                 break
             if "FFmpeg exceeded its processing time limit." in notes:
-                raise JobError("Video processing took too long and was stopped. Try a shorter video or lower output quality.")
+                raise RetryableJobError("Video processing took too long. Retry if available, or use a shorter video or lower output quality.")
             app.logger.warning(
                 "FFmpeg %s attempt failed for job %s (exit %s): %s",
                 encoder_name, job_id, code, " | ".join(notes)
@@ -675,7 +675,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             if code == CANCELLED or is_cancelled(job_id):
                 raise JobCancelled()
             if "FFmpeg exceeded its processing time limit." in notes:
-                raise JobError("The server ran out of time on the second attempt to fit this file size. Try a larger target or a shorter clip.")
+                raise RetryableJobError("The server ran out of time fitting this file size. Retry if available, or try a larger target.")
             if code != 0 and any(
                 line.endswith("Resource temporarily unavailable") for line in notes
             ):
@@ -686,7 +686,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         validation_error = None if encoder_name == "copy" else validate_output(output, info)
         if validation_error:
             app.logger.warning("Output validation failed for job %s: %s", job_id, validation_error)
-            raise JobError("The converted file was incomplete. Please try again.")
+            raise RetryableJobError("The converted file was incomplete. Retry if available.")
         output_size_bytes = output.stat().st_size
         if target_cap is not None and output_size_bytes > target_cap:
             raise JobError("Could not fit this video under the target. Choose a larger size.")
@@ -733,7 +733,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
 
 def run_job(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0,
             *, allow_retry=True):
-    temporary_failure = False
+    can_retry = False
     try:
         # Waits for a free slot (the job shows as "Queued" meanwhile), then converts.
         with slots:
@@ -742,7 +742,7 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
                 if not job or job.get("status") != "Queued":
                     return
                 job["status"] = "Processing"
-            temporary_failure = convert(job_id, source, output, preset, enhance, operation, compression, target_size_mb)
+            can_retry = convert(job_id, source, output, preset, enhance, operation, compression, target_size_mb)
     finally:
         # Publish an optional Retry only after this attempt's output is gone, so it
         # cannot race an earlier attempt's cleanup or start a second worker.
@@ -751,7 +751,7 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
             try:
                 if not current or current.get("status") != "Done":
                     output.unlink(missing_ok=True)
-                if allow_retry and temporary_failure and current and current.get("status") == "Failed":
+                if allow_retry and can_retry and current and current.get("status") == "Failed":
                     retain_retry_source_locked(job_id, source, output,
                                                (preset, enhance, operation, compression, target_size_mb))
             finally:

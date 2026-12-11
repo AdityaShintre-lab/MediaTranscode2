@@ -122,6 +122,36 @@ class MediaTranscodeAPITests(unittest.TestCase):
                     created.pop(job_id, None)
                     source_refcounts.pop(source.name, None)
 
+    def test_timeout_can_retry_without_upload_once(self):
+        job_id = "synthetic-timeout-test"
+        headers = {"X-Owner-Key": self.owner_key}
+        with tempfile.TemporaryDirectory() as dirname:
+            source, output = Path(dirname) / "input.mp4", Path(dirname) / "output.mp4"
+            source.write_bytes(b"synthetic fixture")
+            with lock:
+                jobs[job_id] = {"id": job_id, "status": "Queued", "owner_hash": owner_key_hash(self.owner_key)}
+                source_refcounts[source.name] = 1
+            try:
+                with patch("backend.app.video_info", return_value={"width": 640, "height": 360, "duration": 1}), patch(
+                    "backend.app.run_ffmpeg", return_value=(1, ["FFmpeg exceeded its processing time limit."])
+                ):
+                    run_job(job_id, source, output, "480p")
+                    self.assertGreater(self.client.get("/api/jobs", headers=headers).json[0]["retry_until"], time.time())
+                    self.assertTrue(source.is_file())
+                    with patch("backend.app.JOB_EXECUTOR.submit") as submit:
+                        self.assertEqual(self.client.post(f"/api/jobs/{job_id}/retry", headers=headers).status_code, 202)
+                    worker, *args = submit.call_args.args
+                    worker(*args, **submit.call_args.kwargs)
+                    self.assertEqual(jobs[job_id]["status"], "Failed")
+                    self.assertNotIn(job_id, retry_sources)
+                    self.assertFalse(source.exists())
+            finally:
+                with lock:
+                    retry_sources.pop(job_id, None)
+                    jobs.pop(job_id, None)
+                    created.pop(job_id, None)
+                    source_refcounts.pop(source.name, None)
+
     def test_unretryable_error_and_expired_source_do_not_offer_retry(self):
         job_id = "synthetic-retry-expiry"
         headers = {"X-Owner-Key": self.owner_key}
