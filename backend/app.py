@@ -18,6 +18,11 @@ from flask import Flask, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+if __package__:
+    from .auth import register_auth
+else:
+    from auth import register_auth
+
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
 
@@ -62,6 +67,7 @@ if os.environ.get("TRUST_PROXY", "0") == "1":
     # Render's proxy sets the forwarded headers; trust one hop only in hosted deployment.
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
+register_auth(app)
 
 jobs = {}
 created = {}  # job id -> time the job was created, used only for cleanup

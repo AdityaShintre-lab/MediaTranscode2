@@ -129,8 +129,9 @@
         <p class="side-label second-label">Preferences</p>
         <button class="nav-item" data-page="presets"><svg class="ico" aria-hidden="true"><use href="#i-preset"/></svg> Preset Profiles</button>
         <button class="nav-item" data-page="settings"><svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg> Settings</button>
+        <button class="nav-item mobile-profile" type="button" data-page="profile">Profile</button>
         <a class="quiet intro-link" href="?intro=1">Play cinematic intro</a>
-        <div class="sidebar-bottom"><div class="avatar">MT</div><div><b>My Workspace</b><small>Personal plan</small></div><span class="dots" aria-hidden="true">•••</span></div>
+        <button class="sidebar-bottom" type="button" data-page="profile"><span class="avatar" aria-hidden="true">MT</span><span><b>Profile</b><small>My Workspace</small></span></button>
       </aside>
 
       <main class="main">
@@ -182,6 +183,19 @@
         <section class="page" id="presets-page">
           <div class="page-intro"><span class="eyebrow">Output settings</span><h2>Preset profiles</h2><p>Choose the balance of quality and file size that works for you.</p></div>
           <div class="preset-grid"><article class="preset-card"><span class="preset-orb orb-full" aria-hidden="true"></span><h3>1080p</h3><p>Full HD · Best detail</p><span class="tag">High quality</span></article><article class="preset-card featured"><span class="preset-orb orb-mid" aria-hidden="true"></span><h3>720p</h3><p>HD · Balanced output</p><span class="tag">Recommended</span></article><article class="preset-card"><span class="preset-orb orb-small" aria-hidden="true"></span><h3>480p</h3><p>Standard · Smaller file</p><span class="tag">Smaller size</span></article></div>
+        </section>
+
+        <section class="page" id="profile-page" aria-labelledby="profile-heading">
+          <div class="page-intro"><h2 id="profile-heading">Your workspace</h2><p>Sign-in is optional. You can convert and download videos as a guest.</p></div>
+          <div class="form-card profile-card">
+            <h3 id="profile-name">Guest workspace</h3>
+            <p class="muted">Your videos and job history are tied to this browser tab, including when you sign in.</p>
+            <p class="muted" id="profile-status" role="status"></p>
+            <div id="google-sign-in"></div>
+            <button class="quiet" id="profile-sign-out" type="button" hidden>Sign out</button>
+            <button class="quiet" id="profile-retry" type="button" hidden>Try again</button>
+            <button class="quiet" type="button" data-go="library">Open video library</button>
+          </div>
         </section>
 
         <section class="page" id="settings-page">

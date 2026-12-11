@@ -1,3 +1,4 @@
 Flask>=3.0,<4.0
+google-auth[requests]>=2.46,<3
 # Production web server used on Render. Not needed (and not supported) on Windows, where you run `python backend/app.py`.
 gunicorn>=22.0,<24.0; sys_platform != "win32"
