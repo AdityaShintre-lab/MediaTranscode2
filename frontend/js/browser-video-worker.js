@@ -62,10 +62,7 @@ self.onmessage = async ({ data: { file, preset, codec, cap, maxBytes } }) => {
     } else if (!cap) {
       const [longSide, shortSide] = PRESET_BOXES[preset] || [1280, 720];
       const [maxW, maxH] = height > width ? [shortSide, longSide] : [longSide, shortSide];
-      const factor = Math.min(maxW / width, maxH / height);
-      if (factor > 1.0001) {
-        throw new Error("This output size needs server processing.");
-      }
+      const factor = Math.min(1, maxW / width, maxH / height);
       const outputWidth = Math.max(2, Math.floor(width * factor / 2) * 2);
       const outputHeight = Math.max(2, Math.floor(height * factor / 2) * 2);
       if (outputHeight !== height || outputWidth !== width || inputCodec !== codec) {
