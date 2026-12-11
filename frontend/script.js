@@ -355,7 +355,7 @@ $("upload-form").addEventListener("submit", async event => {
   event.preventDefault();
   const file = fileInput.files[0];
   if (!file) return $("form-message").textContent = "Please choose a video file.";
-  if (file.size > 500 * 1024 * 1024) return $("form-message").textContent = "This file is larger than 500 MB.";
+  if (file.size > 750 * 1024 * 1024) return $("form-message").textContent = "This file is larger than 750 MB.";
   const operation = $("operation").value;
   const qualities = selectedQuality();
   if (operation === "convert" && qualities.length === 0) {

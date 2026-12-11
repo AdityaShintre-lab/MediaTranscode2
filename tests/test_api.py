@@ -477,6 +477,24 @@ class MediaTranscodeAPITests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("Only MP4", response.json["error"])
 
+    def test_upload_limit_counts_file_bytes_separately_from_multipart_fields(self):
+        with patch("backend.app.MAX_UPLOAD_BYTES", 4), patch(
+            "backend.app.video_info", side_effect=ValueError("test fixture")
+        ) as probe:
+            at_limit = self.client.post(
+                "/api/upload",
+                data={"owner_key": self.owner_key, "video": (io.BytesIO(b"1234"), "clip.mp4")},
+            )
+            self.assertEqual(at_limit.status_code, 400)
+            self.assertIn("recognized as a valid video", at_limit.json["error"])
+            over_limit = self.client.post(
+                "/api/upload",
+                data={"owner_key": self.owner_key, "video": (io.BytesIO(b"12345"), "clip.mp4")},
+            )
+            self.assertEqual(over_limit.status_code, 413)
+            self.assertEqual(over_limit.json["error"], "File is larger than the 750 MB limit.")
+            probe.assert_called_once()
+
     def test_cors_preflight_for_delete(self):
         response = self.client.options(
             "/api/jobs/example",
