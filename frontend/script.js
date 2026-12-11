@@ -37,10 +37,21 @@ const apiUrl = (path) => `${API_BASE}${path}`;
 
 // Every API call goes through here. It always returns parsed JSON or throws an Error with a
 // readable message, so an HTML error page can never reach JSON.parse again.
-async function uploadJson(path, form, onProgress) {
+async function uploadJson(form, onProgress) {
+  const headers = {"X-Owner-Key": ownerKey};
+  let cancelled = false;
+  activeUpload = {abort: () => { cancelled = true; }};
+  const {ticket} = await apiJson("/api/upload-tickets", {method: "POST", headers});
+  const cancelServer = () => apiJson("/api/upload-tickets/" + ticket, {method: "DELETE", headers});
+  if (cancelled) {
+    await cancelServer();
+    throw new Error("Upload cancelled.");
+  }
+
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", apiUrl(path));
+    xhr.open("POST", apiUrl("/api/upload-tickets/" + ticket));
+    xhr.setRequestHeader("X-Owner-Key", ownerKey);
     xhr.upload.addEventListener("progress", event => {
       if (event.lengthComputable) onProgress(event.loaded, event.total);
     });
@@ -55,9 +66,21 @@ async function uploadJson(path, form, onProgress) {
       resolve(data);
     });
     xhr.addEventListener("error", () => reject(new Error("Upload failed because the connection was interrupted.")));
-    xhr.addEventListener("abort", () => reject(new Error("Upload cancelled.")));
+
     xhr.send(form);
-    activeUpload = xhr;
+    activeUpload = {abort: async () => {
+      if (cancelled) return;
+      cancelled = true;
+      xhr.abort();
+      try {
+        await cancelServer();
+        pollJobs();
+        reject(new Error("Upload cancelled."));
+      } catch {
+        pollJobs();
+        reject(new Error("Could not confirm cancellation. Check the queue for active jobs."));
+      }
+    }};
   });
 }
 
@@ -569,7 +592,6 @@ $("upload-form").addEventListener("submit", async event => {
     const requested = sizeTarget ? [qualities[0]] : qualities;
     const pending = [];
     if (encoder !== "server" && browserEligible) {
-      const completed = [];
       const codec = encoder === "av1" ? "av1" : "avc";
       const mbUnit = sizeTarget ? 1000000 : 1048576;
       $("upload-button").textContent = "Converting on device...";
@@ -592,7 +614,16 @@ $("upload-form").addEventListener("submit", async event => {
           });
           const blob = new Blob([buffer], {type: "video/mp4"});
           remaining -= blob.size;
-          completed.push({preset, width, height, blob});
+          const id = "browser-" + crypto.randomUUID();
+          browserOutputs.set(id, blob);
+          jobs.set(id, {
+            id, onDevice: true, filename: file.name, operation, compression, preset,
+            status: "Done", progress: 100, size: file.size / mbUnit,
+            output_size: blob.size / mbUnit, resolution: `${width} × ${height}`,
+            size_change_percent: Math.round((1 - blob.size / file.size) * 1000) / 10,
+            notice: `${encoder === "av1" ? "AV1" : "H.264"} · Converted on this device. Download before closing or refreshing this tab.`,
+          });
+          renderJobs(true);
         } catch (error) {
           if (error.name === "AbortError") throw error;
           console.debug("Browser conversion unavailable:", error.message);
@@ -600,18 +631,6 @@ $("upload-form").addEventListener("submit", async event => {
           pending.push(preset);
         }
       }
-      for (const {preset, width, height, blob} of completed) {
-        const id = "browser-" + crypto.randomUUID();
-        browserOutputs.set(id, blob);
-        jobs.set(id, {
-          id, onDevice: true, filename: file.name, operation, compression, preset,
-          status: "Done", progress: 100, size: file.size / mbUnit,
-          output_size: blob.size / mbUnit, resolution: `${width} × ${height}`,
-          size_change_percent: Math.round((1 - blob.size / file.size) * 1000) / 10,
-          notice: `${encoder === "av1" ? "AV1" : "H.264"} · Converted on this device. Download before closing or refreshing this tab.`,
-        });
-      }
-      if (completed.length) renderJobs(true);
       if (!pending.length) {
         resetUploadForm();
         $("form-message").textContent = "Conversion complete.";
@@ -629,7 +648,7 @@ $("upload-form").addEventListener("submit", async event => {
       ? (remaining <= 0 ? "Browser workspace (128 MB) full. Uploading to the server" : "Browser conversion unavailable. Uploading to the server")
       : "Uploading to the server";
     $("form-message").textContent = uploadLabel + "...";
-    const result = await uploadJson("/api/upload", form, (loaded, total) => {
+    const result = await uploadJson(form, (loaded, total) => {
       const percent = Math.round(loaded / total * 100);
       $("upload-progress").value = percent;
       $("form-message").textContent = `${uploadLabel} · ${percent}% · ${readableSize(loaded / 1024 / 1024)} of ${readableSize(total / 1024 / 1024)}`;
