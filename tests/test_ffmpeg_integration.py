@@ -125,6 +125,12 @@ class FFmpegIntegrationTests(unittest.TestCase):
                 })
 
     def test_720p_retry_reuses_completed_video_parts(self):
+        self.check_checkpoint_retry("720p", False, 160, 90)
+
+    def test_enhanced_1080p_retry_reuses_completed_video_parts(self):
+        self.check_checkpoint_retry("1080p", True, 1920, 1080)
+
+    def check_checkpoint_retry(self, preset, enhance, width, height):
         with tempfile.TemporaryDirectory() as directory:
             fixture = os.path.join(directory, "source.mp4")
             subprocess.run([
@@ -154,7 +160,7 @@ class FFmpegIntegrationTests(unittest.TestCase):
                 with open(fixture, "rb") as source:
                     response = self.client.post("/api/upload", data={
                         "video": (io.BytesIO(source.read()), "checkpoint.mp4"),
-                        "owner_key": self.owner, "preset": "720p",
+                        "owner_key": self.owner, "preset": preset, "enhance": str(enhance).lower(),
                     })
                 self.assertEqual(response.status_code, 201)
                 job_id = response.json["id"]
@@ -169,11 +175,12 @@ class FFmpegIntegrationTests(unittest.TestCase):
                     self.assertEqual(resumed.json["progress"], 48)
                     done = wait_for(lambda job: job["status"] == "Done")
                     output = CONVERTED / done["output"]
+                    self.assertEqual(done["enhancement_applied"], enhance)
                     self.assertEqual(offsets, [0, 15_000_000, 15_000_000, 30_000_000])
                     self.assertEqual(subprocess.check_output([
                         "ffprobe", "-v", "error", "-select_streams", "v:0",
-                        "-show_entries", "stream=nb_frames", "-of", "csv=p=0", str(output),
-                    ], text=True, timeout=30).strip(), "372")
+                        "-show_entries", "stream=width,height,nb_frames", "-of", "csv=p=0", str(output),
+                    ], text=True, timeout=30).strip(), f"{width},{height},372")
                     wait_for(lambda job: not saved_parts(output, job_id))
                 finally:
                     self.client.post(url + "/cancel", headers=headers)
