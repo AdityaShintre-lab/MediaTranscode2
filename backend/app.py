@@ -410,7 +410,7 @@ def available_ffmpeg_filters():
     available = set()
     for line in (result.stdout + "\n" + result.stderr).splitlines():
         parts = line.split()
-        if len(parts) >= 2 and len(parts[0]) == 3:
+        if len(parts) >= 3 and re.fullmatch(r"[TSC.]{2,3}", parts[0]):
             available.add(parts[1])
     return frozenset(available)
 
@@ -807,8 +807,9 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18",
             ] + memory_args))
 
+        checkpoint_preset = (preset == "720p" and not enhance) or (preset == "1080p" and enhancement_applied)
         shape = checkpoint_shape(info) if (
-            operation == "convert" and preset == "720p" and not enhance and not info.get("is_hdr")
+            operation == "convert" and checkpoint_preset and not info.get("is_hdr")
             and encoder_attempts[0][0] != "copy"
         ) else None
         if shape:
