@@ -29,7 +29,7 @@
     }
   </script>
   <script>
-    if (location.hostname === 'mediatranscode.vercel.app' || location.hostname === 'mediatranscode2.vercel.app') {
+    if (window.MEDIATRANSCODE_ANALYTICS_ALLOWED) {
       window.va = window.va || function () {
         (window.vaq = window.vaq || []).push(arguments);
       };
