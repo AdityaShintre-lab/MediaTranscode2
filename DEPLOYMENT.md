@@ -177,3 +177,10 @@ and the license is shipped beside the bundle at `frontend/vendor/MEDIABUNNY-LICE
 ### Retrying a temporary processing failure
 
 The job owner can retry once without uploading again when the worker reports a temporary processing error and the input is still available. The API retains those original uploads for up to ten minutes on the same instance, without copying them. At most eight failed jobs are eligible and their unique retained files share a 500 MiB cap. Cancelled jobs, invalid files, unsupported resolutions, and failures to fit the target are not retried. Delete removes a retained source when nothing else needs it. A Render restart or another worker host can lose the job and its source; this is not cross-host recovery.
+# Usage analytics
+
+Vercel Analytics counts visits and page views. To enable conversion and download counts under GoatCounter's free hosted plan, set `MEDIATRANSCODE_GOATCOUNTER_SITE` in `frontend/config.js` to the project's GoatCounter site code and redeploy. Only the public site code belongs in this file.
+
+Open `https://mediatranscode.vercel.app/?internal=1` in each owner or manual QA browser profile before using the app. This excludes the current site in that profile from analytics. The setting is browser-local and lasts until site data is cleared. Local development, deployment previews, and browsers reporting WebDriver are also excluded.
+
+The GoatCounter dashboard can show `video-processed` for successful conversions and compressions observed by the browser, and `video-download-started` for initiated downloads. Download completion on the user's device is not observable. Browser blocking and closed tabs can cause undercounts.

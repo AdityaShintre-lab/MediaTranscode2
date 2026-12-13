@@ -2,6 +2,7 @@
 // layers (js/main.js), so it keeps working if WebGL, video or GSAP are unavailable.
 import { Sound } from './js/sound.js';
 import { refreshProfile } from './js/profile.js';
+import { trackUsage } from './js/usage-analytics.js';
 
 const pages = ["library", "upload", "queue", "presets", "settings", "profile"];
 const jobs = new Map();
@@ -263,6 +264,7 @@ function triggerDownloadUrl(url, job) {
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
+  trackUsage("video-download-started");
 }
 
 async function fetchOutput(id, action, signal) {
@@ -624,6 +626,7 @@ $("upload-form").addEventListener("submit", async event => {
             size_change_percent: Math.round((1 - blob.size / file.size) * 1000) / 10,
             notice: `${encoder === "av1" ? "AV1" : "H.264"} · Converted on this device. Download before closing or refreshing this tab.`,
           });
+          trackUsage("video-processed");
           renderJobs(true);
         } catch (error) {
           if (error.name === "AbortError") throw error;
@@ -696,7 +699,12 @@ async function pollJobs() {
       }
     });
     latest.forEach(job => {
-      if (!deletedJobs.has(job.id) && (jobs.get(job.id)?.localAdded ?? 0) <= started) jobs.set(job.id, job);
+      const previous = jobs.get(job.id);
+      if (deletedJobs.has(job.id) || (previous?.localAdded ?? 0) > started) return;
+      jobs.set(job.id, job);
+      if (job.status === "Done" && (previous?.status === "Queued" || previous?.status === "Processing")) {
+        trackUsage("video-processed");
+      }
     });
     renderJobs();
     if (hasActiveJobs()) {
