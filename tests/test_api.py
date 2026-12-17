@@ -27,6 +27,24 @@ class MediaTranscodeAPITests(unittest.TestCase):
             ticket_attempts.clear()
             upload_tickets.clear()
 
+    def test_staging_origin_gate(self):
+        headers = {"X-Owner-Key": self.owner_key}
+        with patch("backend.app.STAGING_PREVIEW", True), patch(
+            "backend.app.origin_allowed", side_effect=lambda origin: origin == "https://preview.example"
+        ):
+            for origin in (None, "https://mediatranscode.vercel.app"):
+                attempt = dict(headers)
+                if origin:
+                    attempt["Origin"] = origin
+                self.assertEqual(self.client.get("/api/jobs", headers=attempt).status_code, 403)
+                self.assertEqual(self.client.post("/api/upload", headers=attempt).status_code, 403)
+            allowed = dict(headers, Origin="https://preview.example")
+            response = self.client.get("/api/jobs", headers=allowed)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["Access-Control-Allow-Origin"], allowed["Origin"])
+            self.assertEqual(self.client.get("/api/health").status_code, 200)
+            self.assertEqual(self.client.get("/api/download/unknown").status_code, 404)
+
     def test_oversized_compression_is_rejected_before_queueing(self):
         with patch("backend.app.COMPRESSION_MEMORY_PROFILE", True), patch(
             "backend.app.video_info", return_value={"duration": 10, "width": 3840, "height": 2160}

@@ -3,6 +3,8 @@
 import { Sound } from './js/sound.js';
 import { refreshProfile } from './js/profile.js';
 import { trackUsage } from './js/usage-analytics.js';
+import { requestJson } from './js/generated/api-client.js';
+import { startConversion } from './js/generated/browser-conversion.js';
 
 const pages = ["library", "upload", "queue", "presets", "settings", "profile"];
 const jobs = new Map();
@@ -35,6 +37,7 @@ const icon = (name, cls = "ico") => `<svg class="${cls}" aria-hidden="true"><use
 // Backend address from config.js. "" = same origin (local development).
 const API_BASE = String(window.MEDIATRANSCODE_API_BASE || "").replace(/\/+$/, "");
 const apiUrl = (path) => `${API_BASE}${path}`;
+const browserOnly = window.MEDIATRANSCODE_BROWSER_ONLY === true;
 
 // Every API call goes through here. It always returns parsed JSON or throws an Error with a
 // readable message, so an HTML error page can never reach JSON.parse again.
@@ -53,6 +56,7 @@ async function uploadJson(form, onProgress) {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", apiUrl("/api/upload-tickets/" + ticket));
     xhr.setRequestHeader("X-Owner-Key", ownerKey);
+    xhr.timeout = 60 * 60 * 1000;
     xhr.upload.addEventListener("progress", event => {
       if (event.lengthComputable) onProgress(event.loaded, event.total);
     });
@@ -67,6 +71,10 @@ async function uploadJson(form, onProgress) {
       resolve(data);
     });
     xhr.addEventListener("error", () => reject(new Error("Upload failed because the connection was interrupted.")));
+    xhr.addEventListener("timeout", () => {
+      cancelServer().catch(() => {});
+      reject(new Error("Upload timed out. Please try again."));
+    });
 
     xhr.send(form);
     activeUpload = {abort: async () => {
@@ -85,24 +93,7 @@ async function uploadJson(form, onProgress) {
   });
 }
 
-async function apiJson(path, options) {
-  let response;
-  try {
-    response = await fetch(apiUrl(path), options);
-  } catch (error) {
-    throw new Error("Could not reach the conversion server. It may be starting up, so wait a minute and try again.");
-  }
-  if (!(response.headers.get("content-type") || "").includes("application/json")) {
-    if ([502, 503, 504].includes(response.status)) {
-      throw new Error(`The conversion server is starting up or busy (HTTP ${response.status}). Wait a minute and try again.`);
-    }
-    throw new Error(`The server did not answer with JSON (HTTP ${response.status}). ` +
-      (API_BASE ? "Check the backend URL in frontend/config.js." : "No backend URL is set in frontend/config.js."));
-  }
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || `Request failed (HTTP ${response.status}).`);
-  return data;
-}
+const apiJson = (path, options) => requestJson(API_BASE, path, options);
 
 function showPage(name) {
   pages.forEach(page => {
@@ -142,6 +133,12 @@ function toast(message) {
 async function checkHealth() {
   const dot = $("health-dot"), text = $("health-text");
   if (!dot || !text) return;
+  if (browserOnly) {
+    const ready = window.isSecureContext && typeof VideoEncoder === "function" && typeof VideoDecoder === "function";
+    dot.className = ready ? "online-dot" : "online-dot warn";
+    text.textContent = ready ? "On-device preview" : "Browser conversion unavailable";
+    return;
+  }
   try {
     const data = await apiJson("/api/health");
     if (data.ffmpeg && data.ffprobe) {
@@ -501,32 +498,10 @@ compressionSelect.addEventListener("change", updateOperationControls);
 updateOperationControls();
 
 function encodeInBrowser(file, options, onProgress) {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL("./js/browser-video-worker.js", import.meta.url), {type: "module"});
-    let idleTimer;
-    function finish(callback, value) {
-      clearTimeout(timeout);
-      clearTimeout(idleTimer);
-      worker.terminate();
-      callback(value);
-    }
-    const slow = () => finish(reject, new Error("Browser conversion took too long."));
-    const totalMs = options.codec === "av1" ? 600000 : 300000;
-    const timeout = setTimeout(slow, totalMs);
-    idleTimer = setTimeout(slow, 60000);
-    activeUpload = {abort: () => finish(reject, new DOMException("Conversion cancelled.", "AbortError"))};
-    worker.onerror = () => finish(reject, new Error("Browser conversion failed."));
-    worker.onmessage = ({data}) => {
-      if (data.error) finish(reject, new Error(data.error));
-      else if (data.buffer) finish(resolve, data);
-      else {
-        clearTimeout(idleTimer);
-        idleTimer = setTimeout(slow, 60000);
-        onProgress(data.progress);
-      }
-    };
-    worker.postMessage({file, ...options});
-  });
+  const worker = new Worker(new URL("./js/browser-video-worker.js", import.meta.url), {type: "module"});
+  const task = startConversion(worker, file, options, onProgress);
+  activeUpload = {abort: task.abort};
+  return task.result;
 }
 
 function resetUploadForm() {
@@ -644,6 +619,7 @@ $("upload-form").addEventListener("submit", async event => {
       }
     } else pending.push(...qualities);
     if (encoder === "av1") throw new Error("Free some browser workspace by downloading and deleting a finished video, or choose H.264.");
+    if (browserOnly) throw new Error("This preview supports on-device conversion only. Choose a compatible video or use the main website for server conversion.");
     form.append("preset", pending[0] || "720p");
     form.append("presets", pending.join(","));
     $("upload-button").textContent = "Uploading...";
@@ -684,7 +660,7 @@ $("cancel-upload").addEventListener("click", () => activeUpload?.abort());
 let polling = false;
 const hasActiveJobs = () => [...jobs.values()].some(job => job.status === "Queued" || job.status === "Processing");
 async function pollJobs() {
-  if (polling) return;
+  if (browserOnly || polling) return;
   polling = true;
   try {
     const started = Date.now();

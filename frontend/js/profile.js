@@ -74,6 +74,11 @@ async function completeSignIn({ credential }) {
 }
 
 async function loadProfile() {
+  if (window.MEDIATRANSCODE_PREVIEW === true) {
+    showProfile(null);
+    status.textContent = "Sign-in is unavailable in this preview. You can continue as a guest.";
+    return;
+  }
   status.textContent = "Checking sign-in…";
   retry.hidden = true;
   const data = await requestProfile("session");
