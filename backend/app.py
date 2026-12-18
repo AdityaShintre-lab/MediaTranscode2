@@ -712,7 +712,8 @@ def checkpoint_shape(info):
     return count, rate
 
 
-def encode_checkpoints(job_id, source, output, command_prefix, filters, video_args, audio_args, total, shape):
+def encode_checkpoints(job_id, source, output, command_prefix, filters, video_args, audio_args, total, shape,
+                       *, audio_fallback=None):
     frame_count, rate = shape
     chunk_frames = int(15 * rate)
     # Use fixed track timescales and assemble audio from the original once, so no
@@ -759,25 +760,38 @@ def encode_checkpoints(job_id, source, output, command_prefix, filters, video_ar
             with lock:
                 jobs[job_id]["checkpoint_progress"] = min(99, (first + frames) * 100 // frame_count)
         manifest.write_text("ffconcat version 1.0\n" + "".join(f"file '{part.name}'\n" for part in parts), encoding="ascii")
-        run([
+        mux_prefix = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-protocol_whitelist", "file", "-f", "concat", "-safe", "1", "-i", str(manifest),
             "-protocol_whitelist", "file", "-f", input_demuxer(source), "-i", str(source),
             "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy",
-        ] + audio_args + ["-movflags", "+faststart"] + progress_args + [str(output)], 0)
+        ]
+        mux_suffix = ["-movflags", "+faststart"] + progress_args + [str(output)]
+        try:
+            run(mux_prefix + audio_args + mux_suffix, 0)
+        except RetryableJobError:
+            if not audio_fallback or time.monotonic() >= deadline:
+                raise
+            # A nominally compatible AAC stream may have unusual packet metadata.
+            # Only retry the final mux; already encoded video parts remain intact.
+            output.unlink(missing_ok=True)
+            run(mux_prefix + audio_fallback + mux_suffix, 0)
     finally:
         pending.unlink(missing_ok=True)
         manifest.unlink(missing_ok=True)
 
 
-def convert(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0):
+def convert(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0,
+            *, source_info=None):
     source, output = Path(source), Path(output)
     try:
         if is_cancelled(job_id):
             raise JobCancelled()
         source_size_bytes = source.stat().st_size
         try:
-            info = video_info(source)
+            # Admission already probed the immutable source. Reuse those trusted
+            # details for newly queued siblings; recovered/retried jobs still probe.
+            info = source_info if source_info is not None else video_info(source)
         except subprocess.TimeoutExpired as error:
             raise RetryableJobError("Video analysis timed out. Retry if available.") from error
         if is_cancelled(job_id):
@@ -851,7 +865,15 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             video_filters = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
         command_prefix += ["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
         filter_args = ["-vf", video_filters] if video_filters else []
-        audio_args = ["-c:a", "aac", "-b:a", "128k" if operation == "compress" else "192k"]
+        # Conversion changes resolution/format, not audio quality. Keep compatible
+        # AAC packets intact instead of needlessly encoding them a second time.
+        # Compression (including target-size) must retain its original audio budget.
+        encode_audio_args = ["-c:a", "aac", "-b:a", "128k" if operation == "compress" else "192k"]
+        audio_args = (
+            ["-c:a", "copy"] if operation == "convert" and info.get("copy_compatible_audio")
+            else encode_audio_args
+        )
+        audio_fallback = encode_audio_args if audio_args != encode_audio_args and info.get("has_audio") else None
         command_suffix = [
             "-movflags", "+faststart",
             "-progress", "pipe:1", "-nostats", str(output)
@@ -883,9 +905,12 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 encoder_attempts.append(("h264_qsv", filter_args + audio_args + [
                     "-c:v", "h264_qsv", "-pix_fmt", "nv12", "-global_quality", "20",
                 ]))
-            encoder_attempts.append(("libx264", filter_args + audio_args + [
+            cpu_video_args = [
                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18",
-            ] + memory_args))
+            ] + memory_args
+            encoder_attempts.append(("libx264", filter_args + audio_args + cpu_video_args))
+            if audio_fallback:
+                encoder_attempts.append(("libx264", filter_args + audio_fallback + cpu_video_args))
 
         checkpoint_preset = (preset == "720p" and not enhance) or (preset == "1080p" and enhancement_applied)
         shape = checkpoint_shape(info) if (
@@ -894,9 +919,8 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         ) else None
         if shape:
             encoder_name = "libx264"
-            _, args = encoder_attempts[-1]
-            video_args = args[len(filter_args) + len(audio_args):]
-            encode_checkpoints(job_id, source, output, command_prefix, filter_args, video_args, audio_args, total, shape)
+            encode_checkpoints(job_id, source, output, command_prefix, filter_args, cpu_video_args, audio_args,
+                               total, shape, audio_fallback=audio_fallback)
             with lock:
                 jobs[job_id]["encoder"] = encoder_name
         else:
@@ -1038,7 +1062,7 @@ def flush_deferred_locked():
 
 
 def run_job(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0,
-            *, allow_retry=True):
+            *, allow_retry=True, source_info=None):
     can_retry = False
     try:
         with slots:
@@ -1055,6 +1079,7 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
                     app.logger.exception("Could not persist job start")
                     return
             if durable_media and not source.is_file():
+                source_info = None
                 try:
                     if not durable_media.restore(file_key("src", source), source):
                         raise StorageError("The original video is no longer available.", 404)
@@ -1064,7 +1089,8 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
                             jobs[job_id].update(status="Failed", error=str(error))
                     can_retry = True
                     return
-            can_retry = convert(job_id, source, output, preset, enhance, operation, compression, target_size_mb)
+            can_retry = convert(job_id, source, output, preset, enhance, operation, compression, target_size_mb,
+                                source_info=source_info)
     finally:
         with lock:
             current = jobs.get(job_id)
@@ -1501,7 +1527,8 @@ def upload(ticket=None, *, prepared_source=None, prepared_form=None, group_id=No
     submitted = 0
     try:
         for job_id, source, output, selected_preset in jobs_to_submit:
-            JOB_EXECUTOR.submit(run_job, job_id, source, output, selected_preset, enhance, operation, compression, target_size_mb)
+            JOB_EXECUTOR.submit(run_job, job_id, source, output, selected_preset, enhance, operation,
+                                compression, target_size_mb, source_info=details)
             submitted += 1
     except RuntimeError:
         # Workers already accepted by the executor release their own references.
@@ -1529,6 +1556,36 @@ def chunk_identity(upload_id, extension):
     owner_hash = owner_key_hash(owner)
     source = UPLOADS / f"chunk_{owner_hash}_{upload_id}.{extension}"
     return (owner, owner_hash, source, file_key("src", source)), None
+
+
+def chunk_cache_path(source):
+    return source.with_name(source.name + ".upload-cache")
+
+
+def cache_uploaded_part(source, index, data):
+    """Best-effort cache of Worker-acknowledged chunks, never the source of truth.
+
+    Caller holds the job lock to exclude finalization/cancellation. A sparse
+    local file permits out-of-order writes and can become the admitted source
+    only after every part is verified against the durable manifest.
+    """
+    cache = chunk_cache_path(source)
+    try:
+        if shutil.disk_usage(cache.parent).free < MIN_UPLOAD_DISK_HEADROOM + len(data):
+            return
+        descriptor = os.open(cache, os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(descriptor, "r+b") as stream:
+            stream.seek(index * PART_BYTES)
+            stream.write(data)
+    except OSError:
+        # Durable storage has already acknowledged this exact checksum. A disk
+        # shortage/cache failure must not turn a successful upload into a failure.
+        app.logger.debug("Skipping optional upload cache write")
+
+
+def discard_chunk_cache(source):
+    with suppress(OSError):
+        chunk_cache_path(source).unlink(missing_ok=True)
 
 
 def upload_cancelled_locked(group):
@@ -1600,7 +1657,7 @@ def receive_chunk(upload_id, extension, index):
     identity, error = chunk_identity(upload_id, extension)
     if error:
         return error
-    _, owner_hash, _, key = identity
+    _, owner_hash, source, key = identity
     with lock:
         if upload_cancelled_locked((owner_hash, upload_id)):
             return jsonify(error="Upload cancelled. Start a new upload."), 409
@@ -1615,6 +1672,11 @@ def receive_chunk(upload_id, extension, index):
     if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
         return jsonify(error="Part checksum mismatch."), 400
     durable_media.put_part(key, index, data, sha)
+    with lock:
+        group = (owner_hash, upload_id)
+        if (not upload_cancelled_locked(group) and group not in chunk_finalizing
+                and source.name not in source_refcounts and not chunk_jobs_locked(owner_hash, upload_id)):
+            cache_uploaded_part(source, index, data)
     return jsonify(ok=True)
 
 
@@ -1642,7 +1704,7 @@ def finish_chunked_upload(upload_id, extension):
             return jsonify(error="Upload not found."), 404
         if not info["ready"]:
             info = durable_media.complete(key)
-        if not durable_media.restore(key, source):
+        if not durable_media.restore(key, source, info=info, cache_path=chunk_cache_path(source)):
             return jsonify(error="The upload could not be restored."), 503
         metadata = info["metadata"]
         fields = {**metadata["fields"], "filename": metadata["filename"], "owner_key": owner}
@@ -1653,6 +1715,7 @@ def finish_chunked_upload(upload_id, extension):
         return response
     finally:
         with lock:
+            discard_chunk_cache(source)
             chunk_finalizing.discard(group)
             if source.name not in source_refcounts:
                 source.unlink(missing_ok=True)
@@ -1669,6 +1732,8 @@ def cancel_chunked_upload(upload_id, extension):
         mark_upload_cancelled_locked(group)
         siblings = [job["id"] for job in chunk_jobs_locked(owner_hash, upload_id)
                     if job["status"] in ("Queued", "Processing")]
+        if group not in chunk_finalizing:
+            discard_chunk_cache(source)
         if source.name not in source_refcounts:
             durable_media.delete_file(key)
     for job_id in siblings:

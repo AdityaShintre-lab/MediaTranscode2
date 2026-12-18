@@ -6,6 +6,7 @@ import { trackUsage } from './js/usage-analytics.js';
 import { requestJson } from './js/generated/api-client.js';
 import { startConversion } from './js/generated/browser-conversion.js';
 import { startResumableUpload } from './js/generated/resumable-upload.js';
+import { browserInputLimit, needsServerForEntireSource } from './js/generated/browser-policy.js';
 
 const pages = ["library", "upload", "queue", "presets", "settings", "profile"];
 const jobs = new Map();
@@ -547,7 +548,7 @@ $("upload-form").addEventListener("submit", async event => {
   const presetCompression = operation === "compress" && ["light", "balanced", "strong"].includes(compression);
   const browserShapeOk = presetCompression || sizeTarget || (operation === "convert" && !enhance &&
     (encoder !== "av1" || qualities.length === 1));
-  const browserSizeOk = file.size <= 100 * 1024 * 1024;
+  const browserSizeOk = file.size <= browserInputLimit(encoder, navigator.deviceMemory, navigator.hardwareConcurrency);
   const browserCodecReady = window.isSecureContext && typeof Worker === "function" &&
     typeof VideoEncoder === "function" && typeof VideoDecoder === "function";
   const browserEligible = browserCodecReady && hasAllowedExtension(file.name) && browserSizeOk && browserShapeOk;
@@ -585,8 +586,9 @@ $("upload-form").addEventListener("submit", async event => {
       const codec = encoder === "av1" ? "av1" : "avc";
       const mbUnit = sizeTarget ? 1000000 : 1048576;
       $("upload-button").textContent = "Converting on device...";
+      let sourceRequiresServer = false;
       for (const preset of requested) {
-        if (remaining <= 0) {
+        if (remaining <= 0 || sourceRequiresServer) {
           pending.push(preset);
           continue;
         }
@@ -619,6 +621,7 @@ $("upload-form").addEventListener("submit", async event => {
           if (error.name === "AbortError") throw error;
           console.debug("Browser conversion unavailable:", error.message);
           if (encoder === "av1") throw new Error("This browser could not finish this AV1 export. Choose Automatic H.264 to use the server fallback.");
+          sourceRequiresServer = needsServerForEntireSource(error.message);
           pending.push(preset);
         }
       }

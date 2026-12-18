@@ -79,6 +79,8 @@ class FFmpegIntegrationTests(unittest.TestCase):
                 if extra.get("verify_streams"):
                     self.assertEqual(latest[job_id]["encoder"], "copy")
                     self.assertEqual(self.stream_hashes(output), extra["verify_streams"])
+                if extra.get("verify_audio"):
+                    self.assertEqual(self.audio_hash(output), extra["verify_audio"])
                 if extra.get("verify_cap_bytes"):
                     self.assertLessEqual(output.stat().st_size, extra["verify_cap_bytes"])
                     streams = json.loads(subprocess.check_output(
@@ -107,6 +109,25 @@ class FFmpegIntegrationTests(unittest.TestCase):
              "-c", "copy", "-f", "streamhash", "-"],
             timeout=30,
         )
+
+    @staticmethod
+    def audio_hash(path):
+        return subprocess.check_output(
+            ["ffmpeg", "-v", "error", "-i", path, "-map", "0:a:0", "-c", "copy", "-f", "streamhash", "-"],
+            timeout=30,
+        )
+
+    def test_resize_keeps_original_aac_packets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = os.path.join(folder, "resize.mp4")
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", self.video_path, "-vf", "scale=960:540",
+                 "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", "-c:a", "copy", fixture],
+                check=True, timeout=30,
+            )
+            with open(fixture, "rb") as video:
+                self.run_upload({"filename":"resize.mp4", "video_bytes":video.read(),
+                                 "preset":"480p", "verify_audio":self.audio_hash(fixture)})
 
     def test_matching_resolution_preserves_h264_and_aac_streams(self):
         with tempfile.TemporaryDirectory() as folder:

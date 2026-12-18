@@ -30,14 +30,16 @@ test('resumes a real multi-part upload after a page reload and downloads the con
   await select();
   await page.locator('#upload-button').click();
   await expect(page.locator('#form-message')).toContainText('Could not reach', {timeout:30_000});
-  expect(partRequests).toEqual(['0','1','1']);
+  // The bounded parallel lanes may acknowledge the smaller final part first.
+  // Assert the exact attempts without depending on scheduling order.
+  expect([...partRequests].sort()).toEqual(['0','1','1']);
   await page.unroute('**/api/chunked-uploads/*/*/1');
   await page.reload();
   await select();
   await page.locator('#upload-button').click();
   await expect(page.locator('#queue-page')).toHaveClass(/active-page/, {timeout:30_000});
   await expect(page.locator('#queue-list .status.Done')).toHaveCount(1, {timeout:45_000});
-  expect(partRequests).toEqual(['0','1','1','1']);
+  expect([...partRequests].sort()).toEqual(['0','1','1','1']);
   await page.locator('[data-page="library"]').click();
   const card = page.locator('#video-grid .video-card');
   await expect(card).toContainText('resumable.mp4');

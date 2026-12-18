@@ -1,4 +1,5 @@
 import io
+import hashlib
 import os
 import subprocess
 import threading
@@ -78,6 +79,62 @@ class MediaTranscodeAPITests(unittest.TestCase):
         with patch("backend.app.durable_media") as storage:
             self.assertEqual(self.client.post(route, headers=headers, json=metadata).status_code, 400)
             storage.open_file.assert_not_called()
+
+    def test_chunk_cache_is_opportunistic_and_cancellation_cleans_it(self):
+        route = "/api/chunked-uploads/" + "9" * 32 + "/mp4"
+        data = b"verified chunk"
+        headers = {"X-Owner-Key": self.owner_key, "X-Part-SHA256": hashlib.sha256(data).hexdigest()}
+        with tempfile.TemporaryDirectory() as folder, patch("backend.app.UPLOADS", Path(folder)), \
+             patch("backend.app.durable_media") as storage, patch("backend.app.chunk_cancelled", {}):
+            self.assertEqual(self.client.put(route+"/0", headers=headers, data=data).status_code, 200)
+            cache = next(Path(folder).glob("*.upload-cache"))
+            self.assertEqual(cache.read_bytes(), data)
+            self.assertEqual(self.client.delete(route, headers=headers).status_code, 200)
+            self.assertFalse(cache.exists())
+            self.assertEqual(self.client.put(route+"/0", headers=headers, data=data).status_code, 409)
+            storage.put_part.assert_called_once()
+
+    def test_late_storage_acknowledgement_cannot_recreate_cancelled_cache(self):
+        route = "/api/chunked-uploads/" + "a" * 32 + "/mp4"
+        data=b"chunk"
+        headers={"X-Owner-Key":self.owner_key,"X-Part-SHA256":hashlib.sha256(data).hexdigest()}
+        with tempfile.TemporaryDirectory() as folder, patch("backend.app.UPLOADS",Path(folder)), \
+             patch("backend.app.durable_media") as storage, patch("backend.app.chunk_cancelled",{}):
+            def cancelled_before_ack(*args):
+                with app.test_client() as other:
+                    self.assertEqual(other.delete(route,headers=headers).status_code,200)
+            storage.put_part.side_effect=cancelled_before_ack
+            self.assertEqual(self.client.put(route+"/0",headers=headers,data=data).status_code,200)
+            self.assertEqual(list(Path(folder).iterdir()),[])
+
+    def test_resize_falls_back_to_legacy_audio_encoding_if_packet_copy_fails(self):
+        job_id="audio-copy-fallback"
+        with tempfile.TemporaryDirectory() as folder:
+            source,output=Path(folder)/"source.mp4",Path(folder)/"output.mp4"
+            source.write_bytes(b"fixture")
+            info={"width":960,"height":540,"duration":2,"has_audio":True,"copy_compatible_audio":True}
+            def run(command,*args):
+                if command[command.index("-c:a")+1]=="copy":
+                    return 1,["AAC mux rejected"]
+                output.write_bytes(b"output")
+                return 0,[]
+            with lock:
+                jobs[job_id]={"id":job_id,"status":"Processing"}
+            try:
+                with patch("backend.app.run_ffmpeg",side_effect=run) as encoder, \
+                     patch("backend.app.video_info") as probe, \
+                     patch("backend.app.validate_output",return_value=None):
+                    convert(job_id,source,output,"480p",source_info=info)
+                    probe.assert_not_called()
+                self.assertEqual(jobs[job_id]["status"],"Done")
+                commands=[c.args[0] for c in encoder.call_args_list]
+                self.assertEqual(len(commands),2)
+                self.assertEqual(commands[0][commands[0].index("-c:a")+1],"copy")
+                self.assertEqual(commands[1][commands[1].index("-c:a")+1],"aac")
+                self.assertEqual(commands[0][commands[0].index("-crf")+1],commands[1][commands[1].index("-crf")+1])
+            finally:
+                with lock:
+                    jobs.pop(job_id,None)
 
     def test_oversized_compression_is_rejected_before_queueing(self):
         with patch("backend.app.COMPRESSION_MEMORY_PROFILE", True), patch(

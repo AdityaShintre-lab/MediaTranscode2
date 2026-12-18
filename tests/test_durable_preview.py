@@ -74,7 +74,7 @@ assert client.post(route+"/finish",headers=headers).status_code==409
 import hashlib,os
 from pathlib import Path
 from unittest.mock import patch
-from backend.app import app, jobs
+from backend.app import app, jobs, durable_media, UPLOADS
 client=app.test_client()
 headers={"X-Owner-Key":"a"*64}
 route="/api/chunked-uploads/"+"1"*32+"/mp4"
@@ -85,7 +85,15 @@ assert r.status_code==200 and len(r.json["parts"])==1,r.json
 chunk=data[r.json["part_bytes"]:]
 assert client.put(route+"/1",data=chunk,headers={**headers,"X-Part-SHA256":hashlib.sha256(chunk).hexdigest()}).status_code==200
 with patch("backend.app.JOB_EXECUTOR.submit") as submit:
-    r=client.post(route+"/finish",headers=headers)
+    # Part zero was stored by the old processor whose local disk was lost;
+    # the current processor cached only part one. Fetch exactly the missing
+    # range and verify the admitted result, rather than downloading both.
+    with patch.object(durable_media,"_request",wraps=durable_media._request) as storage_requests:
+        r=client.post(route+"/finish",headers=headers)
+    reads=[call.kwargs["params"]["index"] for call in storage_requests.call_args_list
+           if call.args==("GET","/part")]
+    assert reads==[0],reads
+    assert not list(UPLOADS.glob("*.upload-cache"))
     assert r.status_code==201 and len(r.json["jobs"])==1,r.json
     again=client.post(route+"/finish",headers=headers)
     assert again.status_code==200 and again.json["id"]==r.json["id"],again.json
