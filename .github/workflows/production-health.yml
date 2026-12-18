@@ -20,10 +20,31 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl --fail --silent --show-error --max-time 20 --retry 1 https://mediatranscode.vercel.app/ -o /tmp/page
-          grep -q 'id="upload-form"' /tmp/page
-          curl --fail --silent --show-error --max-time 70 --retry 1 https://mediatranscode2-api.onrender.com/api/health -o /tmp/health
-          jq -e '.status == "ok" and .ffmpeg == true and .ffprobe == true' /tmp/health
+          probe_directory=$(mktemp -d)
+          trap 'rm -rf -- "$probe_directory"' EXIT
+          failed=0
+
+          if ! curl --fail --silent --show-error --max-time 20 --retry 1 \
+            --write-out 'Vercel frontend: HTTP %{http_code}, request ID %header{x-vercel-id}\n' \
+            --output "$probe_directory/page" https://mediatranscode.vercel.app/; then
+            echo '::error::The Vercel frontend did not return a successful response.'
+            failed=1
+          elif ! grep -q 'id="upload-form"' "$probe_directory/page"; then
+            echo '::error::The Vercel frontend response did not contain the upload form.'
+            failed=1
+          fi
+
+          if ! curl --fail --silent --show-error --max-time 70 --retry 1 \
+            --write-out 'Render API: HTTP %{http_code}, routing %header{x-render-routing}, request ID %header{rndr-id}\n' \
+            --output "$probe_directory/health" https://mediatranscode2-api.onrender.com/api/health; then
+            echo '::error::The Render API did not return a successful health response.'
+            failed=1
+          elif ! jq -e '.status == "ok" and .ffmpeg == true and .ffprobe == true' "$probe_directory/health"; then
+            echo '::error::The Render API response did not confirm healthy FFmpeg and FFprobe.'
+            failed=1
+          fi
+
+          exit "$failed"
       - name: Track an outage until recovery
         if: always()
         env:
