@@ -35,6 +35,20 @@ jobs:
       TEST_POSTGRES_URL: postgresql://test:test@127.0.0.1:5432/mediatranscode_test
     steps:
       - uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            storage/package-lock.json
+      - name: Install and test private storage
+        working-directory: storage
+        run: |
+          npm ci
+          npm audit --audit-level=high
+          npm test
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -44,7 +58,7 @@ jobs:
       - name: Install backend requirements
         run: pip install -r requirements.txt -c constraints.txt
       - name: Check Python syntax
-        run: python -m py_compile backend/app.py backend/auth.py backend/job_store.py
+        run: python -m py_compile backend/app.py backend/auth.py backend/job_store.py backend/durable_storage.py
       - name: Run API smoke tests
         run: python -m unittest discover -s tests -v
       - name: Check JavaScript syntax
@@ -54,12 +68,6 @@ jobs:
           for module in frontend/js/*.js; do
             node --input-type=module --check < "$module" || exit 1
           done
-      - name: Set up Node for the frontend
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
       - name: Install locked frontend dependencies
         working-directory: frontend
         run: npm ci
@@ -80,6 +88,11 @@ jobs:
         run: npx playwright install --with-deps chromium
       - name: Exercise full server-backed workspace
         working-directory: frontend
+        run: npm run test:browser
+      - name: Exercise the resumable durable workspace
+        working-directory: frontend
+        env:
+          DURABLE_E2E: "1"
         run: npm run test:browser
       - name: Exercise isolated browser-only preview
         working-directory: frontend

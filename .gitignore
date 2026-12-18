@@ -22,3 +22,6 @@ frontend/test-results/
 *.sqlite3
 *.sqlite3-*
 *.sqlite3.lock
+
+storage/node_modules/
+storage/.wrangler/

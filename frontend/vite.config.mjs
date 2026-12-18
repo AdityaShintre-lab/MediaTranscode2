@@ -50,6 +50,7 @@ export default defineConfig({
         `window.MEDIATRANSCODE_API_BASE = ${JSON.stringify(previewApi)};`,
         "window.MEDIATRANSCODE_PREVIEW = true;",
         `window.MEDIATRANSCODE_BROWSER_ONLY = ${!previewApi};`,
+        `window.MEDIATRANSCODE_RESUMABLE = ${Boolean(previewApi && process.env.MEDIATRANSCODE_RESUMABLE === "1")};`,
         "window.MEDIATRANSCODE_ANALYTICS_ALLOWED = false;",
         "window.MEDIATRANSCODE_GOATCOUNTER_SITE = '';",
       ].join("\n") : await readFile(resolve(root, "config.js"), "utf8");

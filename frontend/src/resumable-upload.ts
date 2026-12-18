@@ -1,0 +1,103 @@
+import { ApiRequestError, requestJson } from "./api-client.js";
+
+type UploadedPart = { idx: number; sha: string; bytes: number };
+type Reservation = { part_bytes: number; parts: UploadedPart[]; ready: boolean; admitted?: boolean; jobs?: unknown[] };
+type UploadResult = { jobs?: unknown[]; id?: string; [key: string]: unknown };
+type StorageAdapter = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+const MAX_PART = 8 * 1024 * 1024;
+const hex = (bytes: ArrayBuffer) => Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
+const sha256 = async (bytes: ArrayBuffer) => hex(await crypto.subtle.digest("SHA-256", bytes));
+
+export function startResumableUpload(
+  base: string, form: FormData, ownerKey: string,
+  progress: (loaded: number, total: number) => void, storage: StorageAdapter = localStorage
+): { result: Promise<UploadResult>; abort: () => void } {
+  const controller = new AbortController();
+  const headers = { "X-Owner-Key": ownerKey };
+  let path = "";
+  let storageKey = "";
+  let cancellation: Promise<void> | undefined;
+  const remove = () => { try { storage.removeItem(storageKey); } catch { /* Resume is optional when storage is disabled. */ } };
+  const cancel = async () => {
+    if (!path) return;
+    await requestJson(base, path, {method: "DELETE", headers});
+    remove();
+  };
+  async function call<T>(route: string, options: RequestInit, timeout?: number): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      controller.signal.throwIfAborted();
+      try {
+        return await requestJson<T>(base, route, {...options, signal: controller.signal}, timeout);
+      } catch (error) {
+        if (controller.signal.aborted || !(error instanceof ApiRequestError) || !error.retryable || attempt >= 1) throw error;
+      }
+    }
+  }
+  const result = (async () => {
+    const file = form.get("video");
+    if (!(file instanceof Blob) || !("name" in file)) throw new Error("Choose a video first.");
+    const selectedFile = file as File;
+    const extension = selectedFile.name.split(".").at(-1)?.toLowerCase();
+    if (!extension || !["mp4", "mov", "mkv"].includes(extension)) throw new Error("Only MP4, MOV and MKV files are supported.");
+    const fields: Record<string, string> = {};
+    for (const key of ["preset", "presets", "operation", "compression", "target_size_mb", "enhance"]) {
+      const value = form.get(key);
+      if (typeof value === "string") fields[key] = value;
+    }
+    const signature = JSON.stringify([ownerKey, selectedFile.name, selectedFile.size, selectedFile.lastModified, fields]);
+    storageKey = `mediatranscode-resume-${await sha256(new TextEncoder().encode(signature).buffer)}`;
+    let uploadId: string | null = null;
+    try { uploadId = storage.getItem(storageKey); } catch { /* Resume is optional when storage is disabled. */ }
+    if (!uploadId || !/^[0-9a-f]{32}$/.test(uploadId)) {
+      uploadId = crypto.randomUUID().replaceAll("-", "");
+      try { storage.setItem(storageKey, uploadId); } catch { /* Continue without a stored resume ID. */ }
+    }
+    path = `/api/chunked-uploads/${uploadId}/${extension}`;
+    controller.signal.throwIfAborted();
+    const reservation = await call<Reservation>(path, {
+      method: "POST", headers: {...headers, "Content-Type": "application/json"},
+      body: JSON.stringify({size: selectedFile.size, filename: selectedFile.name, fields}),
+    });
+    if (reservation.admitted && reservation.jobs) {
+      remove();
+      progress(selectedFile.size, selectedFile.size);
+      return {jobs: reservation.jobs};
+    }
+    if (!Number.isSafeInteger(reservation.part_bytes) || reservation.part_bytes <= 0 || reservation.part_bytes > MAX_PART || !Array.isArray(reservation.parts)) {
+      throw new Error("The server returned invalid upload settings.");
+    }
+    const saved = new Map(reservation.parts.map(part => [part.idx, part.sha]));
+    for (let index = 0, offset = 0; offset < selectedFile.size; index++, offset += reservation.part_bytes) {
+      controller.signal.throwIfAborted();
+      const bytes = await selectedFile.slice(offset, offset + reservation.part_bytes).arrayBuffer();
+      const sha = await sha256(bytes);
+      if (saved.has(index) && saved.get(index) !== sha) {
+        await cancel();
+        throw new Error("The selected file differs from the saved upload. Start again with the correct video.");
+      }
+      if (!saved.has(index)) {
+        await call(path + "/" + index, {method: "PUT", headers: {...headers, "Content-Type": "application/octet-stream", "X-Part-SHA256": sha}, body: bytes});
+      }
+      progress(offset + bytes.byteLength, selectedFile.size);
+    }
+    // Completion is idempotent: the server can return the previously admitted job group.
+    const response = await call<UploadResult>(path + "/finish", {method: "POST", headers}, 15 * 60 * 1000);
+    remove();
+    return response;
+  })().catch(async error => {
+    if (controller.signal.aborted) {
+      try { await (cancellation ?? cancel()); }
+      catch { throw new Error("Could not confirm cancellation. Check the queue for active jobs."); }
+      throw new Error("Upload cancelled.");
+    }
+    throw error;
+  });
+  return {result, abort: () => {
+    if (controller.signal.aborted) return;
+    controller.abort();
+    if (path) {
+      cancellation = cancel();
+      cancellation.catch(() => {});
+    }
+  }};
+}

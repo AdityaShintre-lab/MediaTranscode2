@@ -26,9 +26,11 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 if __package__:
     from .auth import register_auth
     from .job_store import JobStore, JobStoreError
+    from .durable_storage import SiteStorage, StorageError, file_key, PART_BYTES
 else:
     from auth import register_auth
     from job_store import JobStore, JobStoreError
+    from durable_storage import SiteStorage, StorageError, file_key, PART_BYTES
 
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
@@ -88,7 +90,11 @@ source_refcounts = {}  # source filename -> worker reservations plus temporary r
 retry_sources = {}  # job ID -> temporary local retry lease; never exposed directly
 deferred_finalizers = {}
 lock = threading.Lock()
-state_store = JobStore(os.environ["JOB_DATABASE_URL"]) if os.environ.get("JOB_DATABASE_URL") else None
+durable_media = SiteStorage.from_env() if os.environ.get("SITE_STORAGE_URL") else None
+state_store = durable_media or (JobStore(os.environ["JOB_DATABASE_URL"]) if os.environ.get("JOB_DATABASE_URL") else None)
+chunk_finalizing = set()
+chunk_cancelled = set()
+MAX_DURABLE_JOBS = 90
 
 
 class JobCancelled(Exception):
@@ -452,6 +458,23 @@ def is_cancelled(job_id):
         return not job or job.get("status") != "Processing"
 
 
+def durable_delete(kind, path):
+    if durable_media:
+        try:
+            durable_media.delete_file(file_key(kind, path))
+        except JobStoreError:
+            app.logger.warning("Deferred private file cleanup")
+
+
+def source_available(source):
+    return source.is_file() or bool(durable_media and durable_media.ready(file_key("src", source)))
+
+
+def output_available(output):
+    return (output.is_file() and output.stat().st_size > 0) or bool(
+        durable_media and durable_media.ready(file_key("out", output)))
+
+
 def release_source_reference_locked(source):
     remaining = source_refcounts.get(source.name, 0)
     if remaining > 1:
@@ -459,6 +482,7 @@ def release_source_reference_locked(source):
         return
     source_refcounts.pop(source.name, None)
     source.unlink(missing_ok=True)
+    durable_delete("src", source)
 
 
 def release_source_reference(source):
@@ -524,7 +548,17 @@ def retain_retry_source_locked(job_id, source, output, args):
         size = source.stat().st_size
         part_bytes = sum(part.stat().st_size for part in saved_parts(output, job_id))
     except OSError:
-        return
+        if not durable_media:
+            return
+        try:
+            info = durable_media.file_info(file_key("src", source))
+            if not info or not info["ready"]:
+                return
+            size, part_bytes = info["size"], 0
+        except JobStoreError:
+            size, part_bytes = int(jobs.get(job_id, {}).get("size", 0) * 1024 * 1024), 0
+            if size <= 0:
+                return
     retained = {retry.source.name: retry.size for retry in retry_sources.values()}
     retained_part_bytes = sum(retry.part_bytes for retry in retry_sources.values())
     retained[source.name] = size
@@ -925,6 +959,12 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         if target_cap is not None and output_size_bytes > target_cap:
             raise JobError("Could not fit this video under the target. Choose a larger size.")
         output_size_mb = round(output_size_bytes / (1_000_000 if target_cap is not None else 1024 * 1024), 2)
+        if durable_media:
+            try:
+                durable_media.delete_file(file_key("out", output))
+                durable_media.save_file(file_key("out", output), output)
+            except StorageError as error:
+                raise RetryableJobError(str(error)) from error
         with lock:
             job = jobs.get(job_id)
             if not job or job.get("status") != "Processing":
@@ -932,6 +972,12 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             size_change_percent = round((1 - output_size_bytes / source_size_bytes) * 100, 1)
             job.update(status="Done", progress=100, output=output.name,
                        output_size=output_size_mb, size_change_percent=size_change_percent)
+            if durable_media:
+                try:
+                    persist_jobs_locked([job_id])
+                except JobStoreError as error:
+                    job.update(status="Processing", output="", progress=99)
+                    raise RetryableJobError("Private storage could not confirm completion. Retry if available.") from error
     except JobCancelled:
         output.unlink(missing_ok=True)
         return
@@ -1000,6 +1046,16 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
                     can_retry = True
                     app.logger.exception("Could not persist job start")
                     return
+            if durable_media and not source.is_file():
+                try:
+                    if not durable_media.restore(file_key("src", source), source):
+                        raise StorageError("The original video is no longer available.", 404)
+                except StorageError as error:
+                    with lock:
+                        if job_id in jobs and jobs[job_id]["status"] == "Processing":
+                            jobs[job_id].update(status="Failed", error=str(error))
+                    can_retry = True
+                    return
             can_retry = convert(job_id, source, output, preset, enhance, operation, compression, target_size_mb)
     finally:
         with lock:
@@ -1007,6 +1063,7 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
             if not current or current.get("status") != "Done":
                 try:
                     output.unlink(missing_ok=True)
+                    durable_delete("out", output)
                 except OSError:
                     app.logger.exception("Could not remove incomplete output")
             if allow_retry and can_retry and current and current.get("status") == "Failed":
@@ -1061,7 +1118,7 @@ def recover_jobs():
             stale_outputs.append((job_id, output, False))
             continue
         if status in ("Queued", "Processing"):
-            if source.is_file() and job.get("recoveries", 0) < 2:
+            if source_available(source) and job.get("recoveries", 0) < 2:
                 job.update(status="Queued", progress=0, output="", error="")
                 if status == "Processing":
                     job["recoveries"] = job.get("recoveries", 0) + 1
@@ -1074,12 +1131,12 @@ def recover_jobs():
                 job.update(status="Failed", progress=0, output="", error="The interrupted conversion could not be recovered. Please upload the video again.")
                 stale_sources.add(source)
                 stale_outputs.append((job_id, output, False))
-        elif status == "Failed" and record.get("retry") and record["retry"]["expires"] > now and source.is_file():
+        elif status == "Failed" and record.get("retry") and record["retry"]["expires"] > now and source_available(source):
             lease = record["retry"]
-            retry_sources[job_id] = RetrySource(source, output, stored_job_args(job), source.stat().st_size, lease["expires"], lease.get("part_bytes", 0))
+            retry_sources[job_id] = RetrySource(source, output, stored_job_args(job), source.stat().st_size if source.is_file() else lease["size"], lease["expires"], lease.get("part_bytes", 0) if source.is_file() else 0)
             source_refcounts[source.name] = source_refcounts.get(source.name, 0) + 1
         else:
-            if status == "Done" and (job.get("output") != output.name or not output.is_file() or output.stat().st_size == 0):
+            if status == "Done" and (job.get("output") != output.name or not output_available(output)):
                 job.update(status="Failed", progress=0, output="", error="This converted video is no longer on the server. Please convert it again.")
             stale_sources.add(source)
             stale_outputs.append((job_id, output, job["status"] == "Done"))
@@ -1089,12 +1146,14 @@ def recover_jobs():
     for source in stale_sources:
         if source.name not in source_refcounts:
             source.unlink(missing_ok=True)
+            durable_delete("src", source)
     for job_id, output, keep_output in stale_outputs:
         remove_parts(output, job_id)
         output.with_suffix(".part.mp4").unlink(missing_ok=True)
         output.with_suffix(".ffconcat").unlink(missing_ok=True)
         if not keep_output:
             output.unlink(missing_ok=True)
+            durable_delete("out", output)
     for job_id, source, output, args, allow_retry in pending:
         JOB_EXECUTOR.submit(run_job, job_id, source, output, *args, allow_retry=allow_retry)
 
@@ -1110,6 +1169,9 @@ def purge_old_files():
         expired = [i for i in jobs if i not in active and i not in deferred_finalizers and created.get(i, 0) < cutoff]
         persist_jobs_locked(deleted=expired)
         for job_id in expired:
+            expired_job = jobs.get(job_id)
+            if durable_media and expired_job and expired_job.get("output"):
+                durable_delete("out", CONVERTED / Path(expired_job["output"]).name)
             jobs.pop(job_id, None)
             created.pop(job_id, None)
             drop_retry_source_locked(job_id, persist=False)
@@ -1137,6 +1199,11 @@ def cleanup_loop():
                 expire_retry_sources_locked(time.time())
             if CLEANUP_AFTER_HOURS and time.monotonic() >= next_file_cleanup:
                 purge_old_files()
+                if durable_media:
+                    with lock:
+                        retained = {file_key("src", name) for name in source_refcounts}
+                        retained.update(file_key("out", job["output"]) for job in jobs.values() if job.get("output"))
+                        durable_media.collect(retained)
                 next_file_cleanup = time.monotonic() + 600
         except Exception:
             app.logger.exception("Cleanup failed")
@@ -1170,6 +1237,7 @@ def health():
     return jsonify({
         "status": "ok", "message": "MediaTranscode is running",
         "ffmpeg": shutil.which("ffmpeg") is not None, "ffprobe": shutil.which("ffprobe") is not None,
+        "resumable_uploads": durable_media is not None,
     })
 
 
@@ -1225,7 +1293,7 @@ def upload_with_ticket(ticket):
 
 
 @app.post("/api/upload")
-def upload(ticket=None):
+def upload(ticket=None, *, prepared_source=None, prepared_form=None, group_id=None):
     # Apply admission limits before Flask reads the multipart body.
     if not upload_rate_allowed(request.remote_addr or "unknown"):
         return jsonify(error="Too many uploads from this connection. Please wait 10 minutes before trying again."), 429
@@ -1233,7 +1301,7 @@ def upload(ticket=None):
         active_count = sum(1 for job in jobs.values() if job["status"] in ("Queued", "Processing"))
     if active_count >= MAX_ACTIVE_JOBS:
         return jsonify(error="The conversion queue is full right now. Please wait for a job to finish and try again."), 429
-    body_bytes = request.content_length
+    body_bytes = request.content_length if prepared_source is None else None
     if body_bytes is not None:
         if body_bytes > app.config["MAX_CONTENT_LENGTH"]:
             raise RequestEntityTooLarge()
@@ -1241,25 +1309,27 @@ def upload(ticket=None):
         with suppress(OSError):
             if shutil.disk_usage(UPLOADS).free < 2 * body_bytes + MIN_UPLOAD_DISK_HEADROOM:
                 return jsonify(error="The server is low on temporary space. Please try again shortly."), 507
-    video = request.files.get("video")
-    preset = request.form.get("preset", "720p")
-    selected_presets = [p for p in request.form.get("presets", "").split(",") if p]
+    form = prepared_form if prepared_form is not None else request.form
+    video = request.files.get("video") if prepared_source is None else None
+    filename = form.get("filename", "") if prepared_source is not None else (video.filename if video else "")
+    preset = form.get("preset", "720p")
+    selected_presets = [p for p in form.get("presets", "").split(",") if p]
     if not selected_presets:
         selected_presets = [preset]
-    enhance = request.form.get("enhance", "false").lower() in ("1", "true", "yes", "on")
-    operation = request.form.get("operation", "convert")
-    compression = request.form.get("compression", "balanced")
+    enhance = form.get("enhance", "false").lower() in ("1", "true", "yes", "on")
+    operation = form.get("operation", "convert")
+    compression = form.get("compression", "balanced")
     try:
-        target_value = request.form.get("target_size_mb", "0") or "0"
+        target_value = form.get("target_size_mb", "0") or "0"
         target_size_mb = Decimal(target_value)
         if not target_size_mb.is_finite():
             raise ValueError("Non-finite size")
     except (InvalidOperation, ValueError):
         return jsonify(error="Target size must be a valid number of megabytes."), 400
-    owner_key = request.form.get("owner_key", "")
+    owner_key = form.get("owner_key", "")
     if len(owner_key) < OWNER_KEY_MIN_LENGTH:
         return jsonify(error="Your browser session key is missing. Refresh the page and try again."), 400
-    if not video or not video.filename:
+    if not filename:
         return jsonify(error="Choose a video first."), 400
     if preset not in PRESETS or any(p not in PRESETS for p in selected_presets):
         return jsonify(error="Choose valid output quality presets."), 400
@@ -1273,24 +1343,30 @@ def upload(ticket=None):
         return jsonify(error="Choose a valid compression profile."), 400
     if operation == "compress" and compression == "target" and not (Decimal("0.03") <= target_size_mb <= MAX_UPLOAD_MB):
         return jsonify(error=f"Target size must be between 0.03 MB and {MAX_UPLOAD_MB} MB."), 400
-    extension = Path(video.filename).suffix.lower()
+    extension = Path(filename).suffix.lower()
     if extension not in ALLOWED:
         return jsonify(error="Only MP4, MOV and MKV files are supported."), 400
-    if video.stream.seek(0, os.SEEK_END) > MAX_UPLOAD_BYTES:
+    if prepared_source is None:
+        if video.stream.seek(0, os.SEEK_END) > MAX_UPLOAD_BYTES:
+            raise RequestEntityTooLarge()
+        video.stream.seek(0)
+    elif prepared_source.stat().st_size > MAX_UPLOAD_BYTES:
         raise RequestEntityTooLarge()
-    video.stream.seek(0)
 
     owner_hash = owner_key_hash(owner_key)
     if ticket and owner_key != request.headers.get("X-Owner-Key"):
         return jsonify(error="Browser session key mismatch."), 403
-    upload_id = ticket or uuid.uuid4().hex[:10]
-    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(video.filename).name)
-    original_source = UPLOADS / f"{uuid.uuid4().hex[:10]}_{safe_name}"
-    try:
-        video.save(original_source)
-    except OSError:
-        original_source.unlink(missing_ok=True)
-        return jsonify(error="The server could not store this upload (it may be out of disk space). Please try again later."), 507
+    upload_id = group_id or ticket or uuid.uuid4().hex[:10]
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(filename).name)
+    if durable_media and len(safe_name) > 160:
+        safe_name = Path(safe_name).stem[:150] + extension
+    original_source = prepared_source if prepared_source is not None else UPLOADS / f"{uuid.uuid4().hex[:10]}_{safe_name}"
+    if prepared_source is None:
+        try:
+            video.save(original_source)
+        except OSError:
+            original_source.unlink(missing_ok=True)
+            return jsonify(error="The server could not store this upload (it may be out of disk space). Please try again later."), 507
 
     try:
         details = video_info(original_source)
@@ -1329,6 +1405,14 @@ def upload(ticket=None):
             original_source.unlink(missing_ok=True)
             return jsonify(error=str(error)), 400
 
+    if durable_media and prepared_source is None:
+        try:
+            durable_media.save_file(file_key("src", original_source), original_source)
+        except JobStoreError:
+            original_source.unlink(missing_ok=True)
+            durable_delete("src", original_source)
+            raise
+
     job_snapshots = []
     jobs_to_submit = []
     presets_to_process = selected_presets if operation == "convert" else [preset]
@@ -1337,20 +1421,35 @@ def upload(ticket=None):
     # Reserve capacity and create every sibling job in one critical section. This prevents
     # simultaneous uploads (or a multi-quality upload near the limit) from overfilling the queue.
     with lock:
+        if group_id is not None and (owner_hash, group_id) in chunk_cancelled:
+            original_source.unlink(missing_ok=True)
+            durable_delete("src", original_source)
+            return jsonify(error="Upload cancelled."), 409
+        if durable_media and len(jobs) + len(presets_to_process) > MAX_DURABLE_JOBS:
+            original_source.unlink(missing_ok=True)
+            if prepared_source is None:
+                durable_delete("src", original_source)
+            return jsonify(error="The staging library is full. Delete older jobs and try again."), 429
         if ticket is not None and upload_tickets.pop((owner_hash, ticket), (0, None))[0] <= time.monotonic():
             original_source.unlink(missing_ok=True)
+            if prepared_source is None:
+                durable_delete("src", original_source)
             return jsonify(error="Upload cancelled or expired."), 409
         active_jobs = [job for job in jobs.values() if job["status"] in ("Queued", "Processing")]
         if len(active_jobs) + len(presets_to_process) > MAX_ACTIVE_JOBS:
             original_source.unlink(missing_ok=True)
+            if prepared_source is None:
+                durable_delete("src", original_source)
             return jsonify(error="The conversion queue does not have enough room for all selected outputs. Wait for jobs to finish or select fewer qualities."), 429
         owner_active = sum(1 for job in active_jobs if hmac.compare_digest(job.get("owner_hash", ""), owner_hash))
         if owner_active + len(presets_to_process) > MAX_OWNER_ACTIVE_JOBS:
             original_source.unlink(missing_ok=True)
+            if prepared_source is None:
+                durable_delete("src", original_source)
             return jsonify(error=f"You can have at most {MAX_OWNER_ACTIVE_JOBS} active jobs at once. Wait for current jobs to finish or cancel one."), 429
 
         for selected_preset in presets_to_process:
-            job_id = uuid.uuid4().hex[:10]
+            job_id = hashlib.sha256(f"{owner_hash}:{group_id}:{selected_preset}".encode()).hexdigest()[:10] if group_id else uuid.uuid4().hex[:10]
             source = original_source
             output_label = compression if operation == "compress" else selected_preset
             output = CONVERTED / f"{job_id}_{Path(safe_name).stem}_{output_label}.mp4"
@@ -1400,6 +1499,131 @@ def upload(ticket=None):
     return jsonify({**job_snapshots[0], "jobs": job_snapshots}), 201
 
 
+
+def chunk_identity(upload_id, extension):
+    if not durable_media:
+        return None, (jsonify(error="Resumable uploads are unavailable on this server."), 404)
+    owner = request.headers.get("X-Owner-Key", "")
+    if len(owner) < OWNER_KEY_MIN_LENGTH:
+        return None, (jsonify(error="Missing browser session key."), 400)
+    if not re.fullmatch(r"[0-9a-f]{32}", upload_id) or "." + extension not in ALLOWED:
+        return None, (jsonify(error="Invalid upload ID or format."), 400)
+    owner_hash = owner_key_hash(owner)
+    source = UPLOADS / f"chunk_{owner_hash}_{upload_id}.{extension}"
+    return (owner, owner_hash, source, file_key("src", source)), None
+
+
+def chunk_jobs_locked(owner_hash, upload_id):
+    return [job_snapshot_locked(job) for job in jobs.values()
+            if job.get("group_id") == upload_id and hmac.compare_digest(job.get("owner_hash", ""), owner_hash)]
+
+
+@app.post("/api/chunked-uploads/<upload_id>/<extension>")
+def begin_chunked_upload(upload_id, extension):
+    identity, error = chunk_identity(upload_id, extension)
+    if error:
+        return error
+    owner, owner_hash, source, key = identity
+    with lock:
+        already = chunk_jobs_locked(owner_hash, upload_id)
+        if already:
+            return jsonify(jobs=already, admitted=True)
+        if not rate_allowed_locked(request.remote_addr or "unknown", time.time(), attempts=ticket_attempts, limit=TICKET_RATE_LIMIT):
+            return jsonify(error="Too many upload requests. Try again later."), 429
+    if request.content_length is not None and request.content_length > 16384:
+        raise RequestEntityTooLarge()
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify(error="Invalid upload metadata."), 400
+    size = data.get("size")
+    name = data.get("filename")
+    fields = data.get("fields")
+    if (type(size) is not int or not 0 < size <= MAX_UPLOAD_BYTES or
+            not isinstance(name, str) or not 0 < len(name) <= 512 or Path(name).suffix.lower() != "." + extension or
+            not isinstance(fields, dict)):
+        return jsonify(error="Invalid upload size, filename or format."), 400
+    accepted_fields = {"preset", "presets", "operation", "compression", "target_size_mb", "enhance"}
+    if any(field not in accepted_fields or not isinstance(value, str) or len(value) > 80 for field, value in fields.items()):
+        return jsonify(error="Invalid conversion settings."), 400
+    metadata = {"owner_hash": owner_hash, "filename": name, "fields": dict(sorted(fields.items()))}
+    info = durable_media.open_file(key, size, metadata)
+    return jsonify(part_bytes=info["part_bytes"], parts=info["parts"], ready=info["ready"])
+
+
+@app.put("/api/chunked-uploads/<upload_id>/<extension>/<int:index>")
+def receive_chunk(upload_id, extension, index):
+    identity, error = chunk_identity(upload_id, extension)
+    if error:
+        return error
+    _, owner_hash, _, key = identity
+    info = durable_media.file_info(key)
+    if not info or info["metadata"].get("owner_hash") != owner_hash:
+        return jsonify(error="Upload not found."), 404
+    size = min(PART_BYTES, info["size"] - index * PART_BYTES)
+    sha = request.headers.get("X-Part-SHA256", "")
+    if size <= 0 or request.content_length != size or not re.fullmatch(r"[0-9a-f]{64}", sha):
+        return jsonify(error="Invalid part length or checksum."), 400
+    data = request.stream.read(size + 1)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
+        return jsonify(error="Part checksum mismatch."), 400
+    durable_media.put_part(key, index, data, sha)
+    return jsonify(ok=True)
+
+
+@app.post("/api/chunked-uploads/<upload_id>/<extension>/finish")
+def finish_chunked_upload(upload_id, extension):
+    identity, error = chunk_identity(upload_id, extension)
+    if error:
+        return error
+    owner, owner_hash, source, key = identity
+    group = (owner_hash, upload_id)
+    with lock:
+        already = chunk_jobs_locked(owner_hash, upload_id)
+        if already:
+            return jsonify({**already[0], "jobs": already}), 200
+        if group in chunk_finalizing:
+            return jsonify(error="The server is already admitting this upload. Try again shortly."), 409
+        if len(chunk_finalizing) >= MAX_ACTIVE_JOBS:
+            return jsonify(error="The staging server is busy. Try again shortly."), 429
+        chunk_finalizing.add(group)
+    try:
+        info = durable_media.file_info(key)
+        if not info or info["metadata"].get("owner_hash") != owner_hash:
+            return jsonify(error="Upload not found."), 404
+        if not info["ready"]:
+            info = durable_media.complete(key)
+        if not durable_media.restore(key, source):
+            return jsonify(error="The upload could not be restored."), 503
+        metadata = info["metadata"]
+        fields = {**metadata["fields"], "filename": metadata["filename"], "owner_key": owner}
+        return upload(prepared_source=source, prepared_form=fields, group_id=upload_id)
+    finally:
+        with lock:
+            chunk_finalizing.discard(group)
+            chunk_cancelled.discard(group)
+            if source.name not in source_refcounts:
+                source.unlink(missing_ok=True)
+
+
+@app.delete("/api/chunked-uploads/<upload_id>/<extension>")
+def cancel_chunked_upload(upload_id, extension):
+    identity, error = chunk_identity(upload_id, extension)
+    if error:
+        return error
+    _, owner_hash, source, key = identity
+    group = (owner_hash, upload_id)
+    with lock:
+        if group in chunk_finalizing:
+            chunk_cancelled.add(group)
+        siblings = [job["id"] for job in chunk_jobs_locked(owner_hash, upload_id)
+                    if job["status"] in ("Queued", "Processing")]
+        if source.name not in source_refcounts:
+            durable_media.delete_file(key)
+    for job_id in siblings:
+        cancel_job(job_id)
+    return jsonify(message="Cancellation processed.")
+
+
 @app.get("/api/jobs")
 def get_jobs():
     owner_key = request.headers.get("X-Owner-Key", "")
@@ -1424,7 +1648,7 @@ def retry_job(job_id):
         retry = retry_sources.get(job_id)
         if job["status"] != "Failed" or not retry or job_id in deferred_finalizers:
             return jsonify(error="Retry is no longer available for this job. If needed, upload the original again."), 409
-        if not retry.source.is_file():
+        if not source_available(retry.source):
             drop_retry_source_locked(job_id)
             return jsonify(error="The original upload is no longer available. Upload it again to retry."), 409
         if sum(job["status"] in ("Queued", "Processing") for job in jobs.values()) >= MAX_ACTIVE_JOBS:
@@ -1515,7 +1739,9 @@ def delete_job(job_id):
 
     # The worker owns the source reference until it exits, even if this record is deleted.
     if output_name:
-        (CONVERTED / Path(output_name).name).unlink(missing_ok=True)
+        output_path = CONVERTED / Path(output_name).name
+        output_path.unlink(missing_ok=True)
+        durable_delete("out", output_path)
     if not worker_has_output:
         for path in CONVERTED.glob(f"{job_id}_*"):
             if path.is_file():
@@ -1551,7 +1777,12 @@ def download(job_id, as_attachment=True):
         return jsonify(error="This converted video is not ready."), 404
     path = CONVERTED / job["output"]
     if not path.exists():
-        return jsonify(error="This converted video is no longer on the server. Please convert it again."), 404
+        if not durable_media or not durable_media.restore(file_key("out", path), path):
+            return jsonify(error="This converted video is no longer on the server. Please convert it again."), 404
+        with lock:
+            if job_id not in jobs or jobs[job_id]["status"] != "Done":
+                path.unlink(missing_ok=True)
+                return jsonify(error="This converted video is not ready."), 404
     base_name = Path(job.get("filename") or "video").stem or "video"
     suffix = "compressed" if job.get("operation") == "compress" else (job.get("preset") or "converted")
     return send_file(
@@ -1572,6 +1803,12 @@ ERROR_TEXT = {
     404: "This endpoint was not found.",
     405: "This method is not allowed for this endpoint.",
 }
+
+
+@app.errorhandler(StorageError)
+def private_storage_error(error):
+    status = error.status if error.status in (400, 404, 409, 507) else 503
+    return jsonify(error=str(error)), status
 
 
 @app.errorhandler(JobStoreError)

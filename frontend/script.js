@@ -5,6 +5,7 @@ import { refreshProfile } from './js/profile.js';
 import { trackUsage } from './js/usage-analytics.js';
 import { requestJson } from './js/generated/api-client.js';
 import { startConversion } from './js/generated/browser-conversion.js';
+import { startResumableUpload } from './js/generated/resumable-upload.js';
 
 const pages = ["library", "upload", "queue", "presets", "settings", "profile"];
 const jobs = new Map();
@@ -13,13 +14,17 @@ const MAX_BROWSER_BYTES = 128 * 1024 * 1024;
 const $ = (id) => document.getElementById(id);
 const OWNER_KEY_STORAGE = "mediatranscode-owner-key";
 function getOwnerKey() {
-  let key = sessionStorage.getItem(OWNER_KEY_STORAGE);
+  let storage = sessionStorage;
+  if (window.MEDIATRANSCODE_RESUMABLE === true) {
+    try { localStorage.getItem(OWNER_KEY_STORAGE); storage = localStorage; } catch {}
+  }
+  let key = storage.getItem(OWNER_KEY_STORAGE) || sessionStorage.getItem(OWNER_KEY_STORAGE);
   if (!key) {
     const bytes = new Uint8Array(32);
     crypto.getRandomValues(bytes);
     key = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-    sessionStorage.setItem(OWNER_KEY_STORAGE, key);
   }
+  storage.setItem(OWNER_KEY_STORAGE, key);
   return key;
 }
 const ownerKey = getOwnerKey();
@@ -42,6 +47,14 @@ const browserOnly = window.MEDIATRANSCODE_BROWSER_ONLY === true;
 // Every API call goes through here. It always returns parsed JSON or throws an Error with a
 // readable message, so an HTML error page can never reach JSON.parse again.
 async function uploadJson(form, onProgress) {
+  if (window.MEDIATRANSCODE_RESUMABLE === true) {
+    let storage;
+    try { storage = localStorage; storage.getItem(OWNER_KEY_STORAGE); }
+    catch { storage = sessionStorage; }
+    const task = startResumableUpload(API_BASE, form, ownerKey, onProgress, storage);
+    activeUpload = {abort: task.abort};
+    return task.result;
+  }
   const headers = {"X-Owner-Key": ownerKey};
   let cancelled = false;
   activeUpload = {abort: () => { cancelled = true; }};
