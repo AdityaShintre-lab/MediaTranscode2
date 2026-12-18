@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Compress a video to fit an upload limit and check that the finished MP4 still looks and sounds good.">
+  <link rel="canonical" href="https://mediatranscode.vercel.app/compress-video-to-size.html">
+  <title>Compress a video to a file-size limit · MediaTranscode2</title>
+  <style>
+    :root { color-scheme: dark; font: 17px/1.65 system-ui, sans-serif; background: #080915; color: #eeeefe; }
+    body { max-width: 720px; padding: 2rem 1.1rem; margin: 0 auto; }
+    a { color: #c4b0ff; }
+    h1, h2 { line-height: 1.2; }
+    section { margin-block: 2rem; }
+  </style>
+</head>
+<body>
+  <header><a href="/">MediaTranscode2</a></header>
+  <main>
+    <h1>How to compress a video to a file-size limit</h1>
+    <p>Check the file-size limit where you plan to send the video. Leave a little room below it if the service also counts other attachments or uses a different definition of MB.</p>
+    <section>
+      <h2>Set a maximum output size</h2>
+      <ol>
+        <li>Open <a href="/#app">MediaTranscode2</a>, choose <strong>Upload Clip</strong>, and select your MP4, MOV, or MKV.</li>
+        <li>Choose <strong>Compress video</strong>, then <strong>Target file size</strong>. Enter your limit in <strong>Maximum output (MB)</strong>.</li>
+        <li>Start the conversion. When it finishes, select <strong>Review</strong> in the Video Library, check the reported size, and download the MP4.</li>
+      </ol>
+      <p>MediaTranscode2 checks the finished MP4 against the limit. If the converter cannot fit the video, try a larger target or a shorter clip.</p>
+    </section>
+    <section>
+      <h2>Check the details that matter</h2>
+      <p>For slides, screen recordings, and subtitles, make sure small text is readable. For moving footage, play a fast scene and look for blockiness or smearing. Listen to the audio before sharing.</p>
+    </section>
+    <section>
+      <h2>Why longer clips lose more detail</h2>
+      <p>The size budget has to cover the entire clip, including audio. At the same target size, a five-minute clip has about one-fifth the average bitrate of a one-minute clip. A very small target can reduce resolution, frame rate, and audio quality. Trimming footage you don’t need gives the remaining video more room.</p>
+    </section>
+  </main>
+  <footer><a href="/privacy.html">Privacy</a> · <a href="/terms.html">Terms</a></footer>
+</body>
+</html>

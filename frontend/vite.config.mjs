@@ -43,7 +43,7 @@ export default defineConfig({
     async closeBundle() {
       const assets = resolve(dist, "assets");
       await mkdir(assets, { recursive: true });
-      for (const file of ["index.html", "privacy.html", "terms.html", "robots.txt", "sitemap.xml"]) {
+      for (const file of ["index.html", "privacy.html", "terms.html", "compress-video-to-size.html", "robots.txt", "sitemap.xml"]) {
         await cp(resolve(root, file), resolve(dist, file));
       }
       for (const file of ["style.css", "cinema.css", "fonts", "media", "vendor"]) {
