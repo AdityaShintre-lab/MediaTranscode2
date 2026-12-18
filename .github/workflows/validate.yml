@@ -9,15 +9,46 @@ on:
     branches:
       - main
       - feature/production-upgrades
+      - feature/architecture-v3
   pull_request:
     branches:
       - main
 
 jobs:
   syntax:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: mediatranscode_test
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d mediatranscode_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_POSTGRES_URL: postgresql://test:test@127.0.0.1:5432/mediatranscode_test
     steps:
       - uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            storage/package-lock.json
+      - name: Install and test private storage
+        working-directory: storage
+        run: |
+          npm ci
+          npm audit --audit-level=high
+          npm test
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -25,9 +56,15 @@ jobs:
       - name: Install FFmpeg for integration tests
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Install backend requirements
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt -c constraints.txt
+      - name: Audit pinned backend dependencies
+        run: |
+          pip check
+          python -m venv "$RUNNER_TEMP/pip-audit"
+          "$RUNNER_TEMP/pip-audit/bin/pip" install pip-audit==2.10.1
+          "$RUNNER_TEMP/pip-audit/bin/pip-audit" -r constraints.txt --no-deps --disable-pip
       - name: Check Python syntax
-        run: python -m py_compile backend/app.py backend/auth.py
+        run: python -m py_compile backend/app.py backend/auth.py backend/job_store.py backend/durable_storage.py
       - name: Run API smoke tests
         run: python -m unittest discover -s tests -v
       - name: Check JavaScript syntax
@@ -37,3 +74,47 @@ jobs:
           for module in frontend/js/*.js; do
             node --input-type=module --check < "$module" || exit 1
           done
+      - name: Install locked frontend dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Validate generated TypeScript and dependency audit
+        working-directory: frontend
+        run: |
+          npm run typecheck
+          npm run check:generated
+          npm audit --audit-level=high
+      - name: Build and test the frontend
+        working-directory: frontend
+        run: |
+          npm run build
+          npm run verify:build
+          npm test
+      - name: Install Chromium for browser tests
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - name: Exercise full server-backed workspace
+        working-directory: frontend
+        run: npm run test:browser
+      - name: Exercise the resumable durable workspace
+        working-directory: frontend
+        env:
+          DURABLE_E2E: "1"
+        run: npm run test:browser
+      - name: Validate private same-origin gateway build
+        working-directory: frontend
+        env:
+          MEDIATRANSCODE_PREVIEW: "1"
+          MEDIATRANSCODE_PREVIEW_SAME_ORIGIN: "1"
+          MEDIATRANSCODE_RESUMABLE: "1"
+        run: |
+          npm run build
+          npm run verify:build
+          npm run test:gateway
+      - name: Exercise isolated browser-only preview
+        working-directory: frontend
+        env:
+          MEDIATRANSCODE_PREVIEW: "1"
+        run: |
+          npm run build
+          npm run verify:build
+          npm run test:browser

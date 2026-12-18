@@ -3,6 +3,10 @@
 import { Sound } from './js/sound.js';
 import { refreshProfile } from './js/profile.js';
 import { trackUsage } from './js/usage-analytics.js';
+import { requestJson } from './js/generated/api-client.js';
+import { startConversion } from './js/generated/browser-conversion.js';
+import { startResumableUpload } from './js/generated/resumable-upload.js';
+import { browserInputLimit, needsServerForEntireSource } from './js/generated/browser-policy.js';
 
 const pages = ["library", "upload", "queue", "presets", "settings", "profile"];
 const jobs = new Map();
@@ -10,14 +14,30 @@ const browserOutputs = new Map();
 const MAX_BROWSER_BYTES = 128 * 1024 * 1024;
 const $ = (id) => document.getElementById(id);
 const OWNER_KEY_STORAGE = "mediatranscode-owner-key";
+const memoryStorage = new Map();
+const memoryAdapter = {
+  getItem: key => memoryStorage.get(key) ?? null,
+  setItem: (key, value) => memoryStorage.set(key, value),
+  removeItem: key => memoryStorage.delete(key),
+};
+function usableStorage(name) {
+  try {
+    const storage = window[name];
+    storage.setItem("mediatranscode-storage-check", "1");
+    storage.removeItem("mediatranscode-storage-check");
+    return storage;
+  } catch { return null; }
+}
+const session = usableStorage("sessionStorage");
+const resumeStorage = window.MEDIATRANSCODE_RESUMABLE === true ? usableStorage("localStorage") || session || memoryAdapter : session || memoryAdapter;
 function getOwnerKey() {
-  let key = sessionStorage.getItem(OWNER_KEY_STORAGE);
-  if (!key) {
+  let key = resumeStorage.getItem(OWNER_KEY_STORAGE) || session?.getItem(OWNER_KEY_STORAGE);
+  if (!key || !/^[a-f0-9]{64}$/.test(key)) {
     const bytes = new Uint8Array(32);
     crypto.getRandomValues(bytes);
     key = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-    sessionStorage.setItem(OWNER_KEY_STORAGE, key);
   }
+  try { resumeStorage.setItem(OWNER_KEY_STORAGE, key); } catch {}
   return key;
 }
 const ownerKey = getOwnerKey();
@@ -35,10 +55,16 @@ const icon = (name, cls = "ico") => `<svg class="${cls}" aria-hidden="true"><use
 // Backend address from config.js. "" = same origin (local development).
 const API_BASE = String(window.MEDIATRANSCODE_API_BASE || "").replace(/\/+$/, "");
 const apiUrl = (path) => `${API_BASE}${path}`;
+const browserOnly = window.MEDIATRANSCODE_BROWSER_ONLY === true;
 
 // Every API call goes through here. It always returns parsed JSON or throws an Error with a
 // readable message, so an HTML error page can never reach JSON.parse again.
 async function uploadJson(form, onProgress) {
+  if (window.MEDIATRANSCODE_RESUMABLE === true) {
+    const task = startResumableUpload(API_BASE, form, ownerKey, onProgress, resumeStorage);
+    activeUpload = {abort: task.abort};
+    return task.result;
+  }
   const headers = {"X-Owner-Key": ownerKey};
   let cancelled = false;
   activeUpload = {abort: () => { cancelled = true; }};
@@ -53,6 +79,7 @@ async function uploadJson(form, onProgress) {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", apiUrl("/api/upload-tickets/" + ticket));
     xhr.setRequestHeader("X-Owner-Key", ownerKey);
+    xhr.timeout = 60 * 60 * 1000;
     xhr.upload.addEventListener("progress", event => {
       if (event.lengthComputable) onProgress(event.loaded, event.total);
     });
@@ -67,6 +94,10 @@ async function uploadJson(form, onProgress) {
       resolve(data);
     });
     xhr.addEventListener("error", () => reject(new Error("Upload failed because the connection was interrupted.")));
+    xhr.addEventListener("timeout", () => {
+      cancelServer().catch(() => {});
+      reject(new Error("Upload timed out. Please try again."));
+    });
 
     xhr.send(form);
     activeUpload = {abort: async () => {
@@ -85,24 +116,7 @@ async function uploadJson(form, onProgress) {
   });
 }
 
-async function apiJson(path, options) {
-  let response;
-  try {
-    response = await fetch(apiUrl(path), options);
-  } catch (error) {
-    throw new Error("Could not reach the conversion server. It may be starting up, so wait a minute and try again.");
-  }
-  if (!(response.headers.get("content-type") || "").includes("application/json")) {
-    if ([502, 503, 504].includes(response.status)) {
-      throw new Error(`The conversion server is starting up or busy (HTTP ${response.status}). Wait a minute and try again.`);
-    }
-    throw new Error(`The server did not answer with JSON (HTTP ${response.status}). ` +
-      (API_BASE ? "Check the backend URL in frontend/config.js." : "No backend URL is set in frontend/config.js."));
-  }
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || `Request failed (HTTP ${response.status}).`);
-  return data;
-}
+const apiJson = (path, options) => requestJson(API_BASE, path, options);
 
 function showPage(name) {
   pages.forEach(page => {
@@ -139,9 +153,15 @@ function toast(message) {
   toastTimer = setTimeout(() => $("toast").classList.remove("show"), 2600);
 }
 
-async function checkHealth() {
+async function checkHealth(attempt = 0) {
   const dot = $("health-dot"), text = $("health-text");
   if (!dot || !text) return;
+  if (browserOnly) {
+    const ready = window.isSecureContext && typeof VideoEncoder === "function" && typeof VideoDecoder === "function";
+    dot.className = ready ? "online-dot" : "online-dot warn";
+    text.textContent = ready ? "On-device preview" : "Browser conversion unavailable";
+    return;
+  }
   try {
     const data = await apiJson("/api/health");
     if (data.ffmpeg && data.ffprobe) {
@@ -154,6 +174,7 @@ async function checkHealth() {
   } catch {
     dot.className = "online-dot off";
     text.textContent = "Server offline or waking";
+    if (attempt < 3 && !document.hidden) setTimeout(() => checkHealth(attempt + 1), 3000 * (attempt + 1));
   }
 }
 checkHealth();
@@ -238,17 +259,11 @@ function renderJobs(force = false) {
 }
 
 async function getMediaToken(id, signal) {
-  const response = await fetch(apiUrl("/api/jobs/" + encodeURIComponent(id) + "/media-token"), {
-    method: "POST",
-    headers: {"X-Owner-Key": ownerKey},
-    signal,
+  const data = await apiJson("/api/jobs/" + encodeURIComponent(id) + "/media-token", {
+    method: "POST", headers: {"X-Owner-Key": ownerKey}, signal,
   });
-  if (!response.ok) {
-    let message = "Could not authorize video access.";
-    try { message = (await response.json()).error || message; } catch {}
-    throw new Error(message);
-  }
-  return (await response.json()).token;
+  if (typeof data.token !== "string") throw new Error("Could not authorize video access.");
+  return data.token;
 }
 
 function outputFilename(job) {
@@ -265,20 +280,6 @@ function triggerDownloadUrl(url, job) {
   anchor.click();
   anchor.remove();
   trackUsage("video-download-started");
-}
-
-async function fetchOutput(id, action, signal) {
-  if (browserOutputs.has(id)) return browserOutputs.get(id);
-  const response = await fetch(apiUrl("/api/" + action + "/" + encodeURIComponent(id)), {
-    headers: {"X-Owner-Key": ownerKey},
-    signal,
-  });
-  if (!response.ok) {
-    let message = action === "preview" ? "Could not load the video for review." : "Download failed.";
-    try { message = (await response.json()).error || message; } catch {}
-    throw new Error(message);
-  }
-  return response.blob();
 }
 
 function saveOutput(blob, job) {
@@ -345,14 +346,23 @@ reviewVideo.addEventListener("error", () => {
 reviewDialog.addEventListener("close", () => {
   if (!reviewDialog.open) clearReview();
 });
-reviewDownload.addEventListener("click", () => {
+reviewDownload.addEventListener("click", async () => {
   if (!activeReview?.job) return;
   if (activeReview.blob) {
     saveOutput(activeReview.blob, activeReview.job);
     return;
   }
   if (activeReview.token) {
-    triggerDownloadUrl(apiUrl("/api/download/" + encodeURIComponent(activeReview.job.id) + "?token=" + encodeURIComponent(activeReview.token)), activeReview.job);
+    const review = activeReview;
+    reviewDownload.disabled = true;
+    try {
+      const token = await getMediaToken(review.job.id, review.controller.signal);
+      if (activeReview === review) triggerDownloadUrl(apiUrl("/api/download/" + encodeURIComponent(review.job.id) + "?token=" + encodeURIComponent(token)), review.job);
+    } catch (error) {
+      if (activeReview === review) reviewStatus.textContent = error.message;
+    } finally {
+      if (activeReview === review) reviewDownload.disabled = false;
+    }
   }
 });
 
@@ -501,32 +511,10 @@ compressionSelect.addEventListener("change", updateOperationControls);
 updateOperationControls();
 
 function encodeInBrowser(file, options, onProgress) {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL("./js/browser-video-worker.js", import.meta.url), {type: "module"});
-    let idleTimer;
-    function finish(callback, value) {
-      clearTimeout(timeout);
-      clearTimeout(idleTimer);
-      worker.terminate();
-      callback(value);
-    }
-    const slow = () => finish(reject, new Error("Browser conversion took too long."));
-    const totalMs = options.codec === "av1" ? 600000 : 300000;
-    const timeout = setTimeout(slow, totalMs);
-    idleTimer = setTimeout(slow, 60000);
-    activeUpload = {abort: () => finish(reject, new DOMException("Conversion cancelled.", "AbortError"))};
-    worker.onerror = () => finish(reject, new Error("Browser conversion failed."));
-    worker.onmessage = ({data}) => {
-      if (data.error) finish(reject, new Error(data.error));
-      else if (data.buffer) finish(resolve, data);
-      else {
-        clearTimeout(idleTimer);
-        idleTimer = setTimeout(slow, 60000);
-        onProgress(data.progress);
-      }
-    };
-    worker.postMessage({file, ...options});
-  });
+  const worker = new Worker(new URL("./js/browser-video-worker.js", import.meta.url), {type: "module"});
+  const task = startConversion(worker, file, options, onProgress);
+  activeUpload = {abort: task.abort};
+  return task.result;
 }
 
 function resetUploadForm() {
@@ -560,7 +548,7 @@ $("upload-form").addEventListener("submit", async event => {
   const presetCompression = operation === "compress" && ["light", "balanced", "strong"].includes(compression);
   const browserShapeOk = presetCompression || sizeTarget || (operation === "convert" && !enhance &&
     (encoder !== "av1" || qualities.length === 1));
-  const browserSizeOk = file.size <= 100 * 1024 * 1024;
+  const browserSizeOk = file.size <= browserInputLimit(encoder, navigator.deviceMemory, navigator.hardwareConcurrency);
   const browserCodecReady = window.isSecureContext && typeof Worker === "function" &&
     typeof VideoEncoder === "function" && typeof VideoDecoder === "function";
   const browserEligible = browserCodecReady && hasAllowedExtension(file.name) && browserSizeOk && browserShapeOk;
@@ -598,8 +586,9 @@ $("upload-form").addEventListener("submit", async event => {
       const codec = encoder === "av1" ? "av1" : "avc";
       const mbUnit = sizeTarget ? 1000000 : 1048576;
       $("upload-button").textContent = "Converting on device...";
+      let sourceRequiresServer = false;
       for (const preset of requested) {
-        if (remaining <= 0) {
+        if (remaining <= 0 || sourceRequiresServer) {
           pending.push(preset);
           continue;
         }
@@ -632,6 +621,7 @@ $("upload-form").addEventListener("submit", async event => {
           if (error.name === "AbortError") throw error;
           console.debug("Browser conversion unavailable:", error.message);
           if (encoder === "av1") throw new Error("This browser could not finish this AV1 export. Choose Automatic H.264 to use the server fallback.");
+          sourceRequiresServer = needsServerForEntireSource(error.message);
           pending.push(preset);
         }
       }
@@ -644,6 +634,7 @@ $("upload-form").addEventListener("submit", async event => {
       }
     } else pending.push(...qualities);
     if (encoder === "av1") throw new Error("Free some browser workspace by downloading and deleting a finished video, or choose H.264.");
+    if (browserOnly) throw new Error("This preview supports on-device conversion only. Choose a compatible video or use the main website for server conversion.");
     form.append("preset", pending[0] || "720p");
     form.append("presets", pending.join(","));
     $("upload-button").textContent = "Uploading...";
@@ -682,22 +673,27 @@ $("upload-form").addEventListener("submit", async event => {
 $("cancel-upload").addEventListener("click", () => activeUpload?.abort());
 
 let polling = false;
+let initialPollFailures = 0;
 const hasActiveJobs = () => [...jobs.values()].some(job => job.status === "Queued" || job.status === "Processing");
 async function pollJobs() {
-  if (polling) return;
+  if (browserOnly || polling) return;
   polling = true;
   try {
     const started = Date.now();
     const latest = await apiJson("/api/jobs", {headers: {"X-Owner-Key": ownerKey}});
+    initialPollFailures = 0;
     // A restarted server forgets its queue; don't leave those jobs spinning forever.
     // (Only judge jobs that existed before this poll began; a poll that started earlier can't list them.)
     const known = new Set(latest.map(job => job.id));
     jobs.forEach(job => {
-      if (!known.has(job.id) && (job.localAdded ?? 0) < started && (job.status === "Queued" || job.status === "Processing")) {
-        job.status = "Failed";
-        job.error = "The server restarted and lost this job. Please upload the file again.";
+      if (!known.has(job.id) && (job.localAdded ?? 0) < started && !browserOutputs.has(job.id)) {
+        if (job.status === "Queued" || job.status === "Processing") {
+          job.status = "Failed";
+          job.error = "The server restarted and lost this job. Please upload the file again.";
+        } else if (window.MEDIATRANSCODE_RESUMABLE === true) jobs.delete(job.id);
       }
     });
+    for (const id of deletedJobs) if (!known.has(id)) deletedJobs.delete(id);
     latest.forEach(job => {
       const previous = jobs.get(job.id);
       if (deletedJobs.has(job.id) || (previous?.localAdded ?? 0) > started) return;
@@ -708,20 +704,24 @@ async function pollJobs() {
     });
     renderJobs();
     if (hasActiveJobs()) {
-      setTimeout(() => { polling = false; pollJobs(); }, 1200);
+      setTimeout(() => { polling = false; pollJobs(); }, document.hidden ? 6000 : 1200);
       return;
     }
   } catch (error) {
     console.error(error);
     // Server asleep or briefly unreachable: keep trying while something is still converting.
-    if (hasActiveJobs()) {
-      setTimeout(() => { polling = false; pollJobs(); }, 4000);
+    if (hasActiveJobs() || (!document.hidden && initialPollFailures++ < 3)) {
+      setTimeout(() => { polling = false; pollJobs(); }, hasActiveJobs() ? 4000 : 4000 * initialPollFailures);
       return;
     }
   }
   polling = false;
 }
 pollJobs();
+window.addEventListener("online", () => { initialPollFailures = 0; checkHealth(); pollJobs(); });
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !browserOnly) { initialPollFailures = 0; checkHealth(); pollJobs(); }
+});
 
 // Workspace content presses in as it enters the viewport, one note per element.
 (function initContentReveals(){

@@ -11,3 +11,6 @@ uploads/
 converted/
 .env
 *.md
+
+# Private Sites Worker is deployed separately from the FFmpeg image.
+storage/

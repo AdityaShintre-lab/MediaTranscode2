@@ -10,7 +10,8 @@ const PRESET_BOXES = {
 };
 
 self.onmessage = async ({ data: { file, preset, codec, compression, cap, maxBytes } }) => {
-  const input = new Input({ source: new BlobSource(file), formats: [MP4, QTFF, MATROSKA] });
+  // Keep the input cache bounded even for the larger automatic AVC file limit.
+  const input = new Input({ source: new BlobSource(file, {maxCacheSize: 8 * 1024 * 1024}), formats: [MP4, QTFF, MATROSKA] });
   try {
     if (!self.VideoEncoder || !self.VideoDecoder) throw new Error("WebCodecs is unavailable.");
     const track = await input.getPrimaryVideoTrack();
@@ -31,6 +32,14 @@ self.onmessage = async ({ data: { file, preset, codec, compression, cap, maxByte
     const audioOptions = { codec: "aac" };
     const keepOriginalStreams = cap && file.size <= cap * 0.95 && inputCodec === codec &&
       (!audio || await audio.getCodec() === "aac");
+    const largerSource = file.size > 100 * 1024 * 1024;
+    // Larger automatic AVC sources are eligible for the lossless packet-copy
+    // fast path only. Leave any newly eligible lossy encoding to the established
+    // server settings until cross-device rate/distortion benchmarks approve it.
+    if (largerSource && (compression || (cap && !keepOriginalStreams) ||
+        inputCodec !== "avc" || codec !== "avc" || (audio && await audio.getCodec() !== "aac"))) {
+      throw new Error("This video needs server processing.");
+    }
     if (compression) {
       // Budget from the whole clip so a complex opening scene cannot inflate the estimate.
       const fraction = { light: 0.78, balanced: 0.55, strong: 0.32 }[compression];
@@ -85,6 +94,7 @@ self.onmessage = async ({ data: { file, preset, codec, compression, cap, maxByte
       const outputWidth = Math.max(2, Math.floor(width * factor / 2) * 2);
       const outputHeight = Math.max(2, Math.floor(height * factor / 2) * 2);
       if (outputHeight !== height || outputWidth !== width || inputCodec !== codec) {
+        if (largerSource) throw new Error("This output needs server processing.");
         video.width = outputWidth;
         video.height = outputHeight;
         video.bitrate = QUALITY_HIGH;
