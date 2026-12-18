@@ -65,3 +65,24 @@ test("a conflicting saved part never proceeds to admission", async t => {
   assert.equal(deleted,true);
   assert.equal(storage.data.size,0);
 });
+
+test("a cancelled reservation clears its obsolete browser resume ID", async t => {
+  const storage = memoryStorage();
+  t.after(() => { globalThis.fetch = originalFetch; });
+  let previous;
+  globalThis.fetch = async (url, options) => {
+    if (!previous) {
+      previous = url;
+      return json({error:"Upload cancelled. Start a new upload."},409);
+    }
+    if (options.method === "POST" && !url.endsWith("/finish")) {
+      assert.notEqual(previous,url);
+      return json({admitted:true,jobs:[{id:"new"}]});
+    }
+    throw new Error("unexpected request");
+  };
+  const start = () => startResumableUpload("https://example.test",sampleForm(),"a".repeat(64),()=>{},storage);
+  await assert.rejects(start().result,/Upload cancelled/);
+  assert.equal(storage.data.size,0);
+  assert.deepEqual(await start().result,{jobs:[{id:"new"}]});
+});

@@ -60,10 +60,18 @@ export function startResumableUpload(base, form, ownerKey, progress, storage = l
         }
         path = `/api/chunked-uploads/${uploadId}/${extension}`;
         controller.signal.throwIfAborted();
-        const reservation = await call(path, {
-            method: "POST", headers: { ...headers, "Content-Type": "application/json" },
-            body: JSON.stringify({ size: selectedFile.size, filename: selectedFile.name, fields }),
-        });
+        let reservation;
+        try {
+            reservation = await call(path, {
+                method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+                body: JSON.stringify({ size: selectedFile.size, filename: selectedFile.name, fields }),
+            });
+        }
+        catch (error) {
+            if (error instanceof ApiRequestError && error.status === 409 && error.message.includes("Upload cancelled"))
+                remove();
+            throw error;
+        }
         if (reservation.admitted && reservation.jobs) {
             remove();
             progress(selectedFile.size, selectedFile.size);
@@ -82,14 +90,36 @@ export function startResumableUpload(base, form, ownerKey, progress, storage = l
                 throw new Error("The selected file differs from the saved upload. Start again with the correct video.");
             }
             if (!saved.has(index)) {
-                await call(path + "/" + index, { method: "PUT", headers: { ...headers, "Content-Type": "application/octet-stream", "X-Part-SHA256": sha }, body: bytes });
+                try {
+                    await call(path + "/" + index, { method: "PUT", headers: { ...headers, "Content-Type": "application/octet-stream", "X-Part-SHA256": sha }, body: bytes });
+                }
+                catch (error) {
+                    if (error instanceof ApiRequestError && error.status === 409 && !controller.signal.aborted) {
+                        await cancel();
+                        throw new Error("The selected file differs from the saved upload. Start again with the correct video.");
+                    }
+                    throw error;
+                }
             }
             progress(offset + bytes.byteLength, selectedFile.size);
         }
         // Completion is idempotent: the server can return the previously admitted job group.
-        const response = await call(path + "/finish", { method: "POST", headers }, 15 * 60 * 1000);
-        remove();
-        return response;
+        let attempt = 0;
+        while (true) {
+            try {
+                const response = await call(path + "/finish", { method: "POST", headers }, 15 * 60 * 1000);
+                remove();
+                return response;
+            }
+            catch (error) {
+                if (error instanceof ApiRequestError && [400, 413, 422].includes(error.status ?? 0))
+                    remove();
+                if (!(error instanceof ApiRequestError) || error.status !== 409 || !error.message.includes("already admitting") || attempt++ >= 3)
+                    throw error;
+                await new Promise(resolve => setTimeout(resolve, 1000 * attempt));
+                controller.signal.throwIfAborted();
+            }
+        }
     })().catch(async (error) => {
         if (controller.signal.aborted) {
             try {

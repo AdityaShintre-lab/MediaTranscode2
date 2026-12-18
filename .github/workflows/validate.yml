@@ -57,6 +57,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Install backend requirements
         run: pip install -r requirements.txt -c constraints.txt
+      - name: Audit pinned backend dependencies
+        run: |
+          pip check
+          python -m venv "$RUNNER_TEMP/pip-audit"
+          "$RUNNER_TEMP/pip-audit/bin/pip" install pip-audit==2.10.1
+          "$RUNNER_TEMP/pip-audit/bin/pip-audit" -r constraints.txt --no-deps --disable-pip
       - name: Check Python syntax
         run: python -m py_compile backend/app.py backend/auth.py backend/job_store.py backend/durable_storage.py
       - name: Run API smoke tests
@@ -94,6 +100,16 @@ jobs:
         env:
           DURABLE_E2E: "1"
         run: npm run test:browser
+      - name: Validate private same-origin gateway build
+        working-directory: frontend
+        env:
+          MEDIATRANSCODE_PREVIEW: "1"
+          MEDIATRANSCODE_PREVIEW_SAME_ORIGIN: "1"
+          MEDIATRANSCODE_RESUMABLE: "1"
+        run: |
+          npm run build
+          npm run verify:build
+          npm run test:gateway
       - name: Exercise isolated browser-only preview
         working-directory: frontend
         env:

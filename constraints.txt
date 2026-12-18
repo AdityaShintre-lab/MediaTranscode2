@@ -9,7 +9,7 @@ cffi==2.1.1
 charset-normalizer==3.5.3
 click==8.5.1
 cryptography==51.0.1
-filelock==3.32.7
+filelock==4.6.2
 google-auth==2.63.7
 gunicorn==23.0.0
 idna==3.22

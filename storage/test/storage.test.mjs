@@ -59,3 +59,58 @@ test("private D1 ledger, checksummed R2 parts, quota, cleanup and processor fenc
   await request("/jobs","POST",{records:[],deleted:[record.job.id]});
   assert.deepEqual((await (await request("/jobs")).json()).records,[]);
 });
+
+test("a resumed reservation refreshes its cleanup lease", async t => {
+  const mf = await startStorage();
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database("DB");
+  const headers = {"X-Storage-Secret":secret,"X-Processor-Epoch":epoch1,"Content-Type":"application/json"};
+  async function call(path, method, data) {
+    const res = await mf.dispatchFetch("http://storage.test/internal"+path,{method,headers,body:data ? JSON.stringify(data):undefined});
+    assert.equal(res.status,200);
+    return await res.json();
+  }
+  await call("/claim","POST",{epoch:epoch1});
+  const stale="src_"+"9".repeat(64);
+  await call("/files","POST",{key,size:10});
+  await call("/files","POST",{key:stale,size:10});
+  await db.prepare("UPDATE files SET updated_at=0").run();
+  await call("/files","POST",{key,size:10});
+  const result = await call("/collect","POST",{protected_keys:[]});
+  assert.equal(result.removed,1);
+  assert.ok(await db.prepare("SELECT key FROM files WHERE key=?").bind(key).first());
+  assert.equal(await db.prepare("SELECT key FROM files WHERE key=?").bind(stale).first(),null);
+});
+
+test("late concurrent deletion cannot erase a replacement file's part records", async t => {
+  const mf = await startStorage();
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database("DB");
+  const media = await mf.getR2Bucket("MEDIA");
+  const {default:worker} = await import("../worker.mjs");
+  const base = {DB:db,MEDIA:media,STORAGE_SECRET:secret};
+  const headers = {"X-Storage-Secret":secret,"X-Processor-Epoch":epoch1};
+  async function call(path,method,body,env=base) {
+    const request = new Request("http://storage.test/internal"+path,{method,headers,body});
+    const result = await worker.fetch(request,env);
+    assert.equal(result.status,200,await result.clone().text());
+    return result;
+  }
+  await call("/claim","POST",JSON.stringify({epoch:epoch1}));
+  await call("/files","POST",JSON.stringify({key,size:3}));
+  let resume, paused;
+  const pause = new Promise(resolve => {resume=resolve;});
+  const ready = new Promise(resolve => {paused=resolve;});
+  const delayed = { ...base, MEDIA: {async list(options) {paused(); await pause; return media.list(options);}, delete: (...args)=>media.delete(...args)} };
+  const oldDelete=call("/files?key="+key,"DELETE",undefined,delayed);
+  await ready;
+  await call("/files?key="+key,"DELETE");
+  await call("/files","POST",JSON.stringify({key,size:3}));
+  const data=Buffer.from("new");
+  await call("/part?key="+key+"&index=0&sha="+digest(data),"PUT",data);
+  await call("/complete?key="+key,"POST");
+  resume();
+  await oldDelete;
+  const got=await call("/part?key="+key+"&index=0","GET");
+  assert.equal(await got.text(),"new");
+});

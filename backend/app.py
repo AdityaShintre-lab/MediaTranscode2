@@ -93,7 +93,8 @@ lock = threading.Lock()
 durable_media = SiteStorage.from_env() if os.environ.get("SITE_STORAGE_URL") else None
 state_store = durable_media or (JobStore(os.environ["JOB_DATABASE_URL"]) if os.environ.get("JOB_DATABASE_URL") else None)
 chunk_finalizing = set()
-chunk_cancelled = set()
+chunk_cancelled = {}  # (owner hash, upload ID) -> monotonic expiry
+MAX_CANCELLED_UPLOADS = 1024
 MAX_DURABLE_JOBS = 90
 
 
@@ -159,6 +160,9 @@ PRESET_BOXES = {
 # the response says so. An entry may use "*" for one hostname label, e.g.
 # https://mediatranscode2-*.vercel.app for preview deployments. A bare "*" allows every site.
 STAGING_PREVIEW = os.environ.get("STAGING_PREVIEW") == "1"
+STAGING_GATEWAY_SECRET = os.environ.get("STAGING_GATEWAY_SECRET", "")
+if STAGING_GATEWAY_SECRET and (not STAGING_PREVIEW or not re.fullmatch(r"[a-f0-9]{64}", STAGING_GATEWAY_SECRET)):
+    raise ValueError("The staging gateway requires STAGING_PREVIEW and a 64-character hex secret.")
 LOCAL_ORIGINS = [
     "https://mediatranscode.vercel.app",
     "http://localhost:3000",
@@ -193,7 +197,7 @@ def create_media_token(job_id, ttl=MEDIA_TOKEN_TTL_SECONDS):
 
 
 def verify_media_token(job_id, token):
-    if not token or "." not in token:
+    if not re.fullmatch(r"[0-9]{1,12}\.[0-9a-f]{64}", token or ""):
         return False
     exp_str, sig = token.split(".", 1)
     try:
@@ -247,6 +251,10 @@ def handle_cors_preflight():
     # Handle browser preflight before any route-level or future auth checks.
     origin = request.headers.get("Origin")
     if STAGING_PREVIEW and request.path.startswith("/api/") and request.path != "/api/health":
+        if STAGING_GATEWAY_SECRET and not hmac.compare_digest(
+            request.headers.get("X-Preview-Gateway", "").encode("utf-8"), STAGING_GATEWAY_SECRET.encode("ascii")
+        ):
+            return jsonify(error="Use the private preview to access this service."), 403
         media_navigation = request.method == "GET" and request.path.startswith(("/api/preview/", "/api/download/"))
         if (origin and not origin_allowed(origin)) or (not origin and not media_navigation):
             return jsonify(error="This staging API is restricted to its preview origin."), 403
@@ -1292,6 +1300,38 @@ def upload_with_ticket(ticket):
             upload_tickets.pop(key, None)
 
 
+def conversion_settings(form):
+    preset = form.get("preset", "720p")
+    selected_presets = [p for p in form.get("presets", "").split(",") if p]
+    if not selected_presets:
+        selected_presets = [preset]
+    enhance = form.get("enhance", "false").lower() in ("1", "true", "yes", "on")
+    operation = form.get("operation", "convert")
+    compression = form.get("compression", "balanced")
+    try:
+        target_value = form.get("target_size_mb", "0") or "0"
+        target_size_mb = Decimal(target_value)
+        if not target_size_mb.is_finite():
+            raise ValueError("Non-finite size")
+    except (InvalidOperation, ValueError):
+        raise JobError("Target size must be a valid number of megabytes.") from None
+    if preset not in PRESETS or any(p not in PRESETS for p in selected_presets):
+        raise JobError("Choose valid output quality presets.")
+    if len(set(selected_presets)) != len(selected_presets):
+        raise JobError("Duplicate output quality selections are not allowed.")
+    if operation == "compress":
+        selected_presets = [preset]
+    if operation not in ("convert", "compress"):
+        raise JobError("Choose a valid operation.")
+    if operation == "compress" and compression not in ("light", "balanced", "strong", "target"):
+        raise JobError("Choose a valid compression profile.")
+    if operation == "compress" and compression == "target" and not (Decimal("0.03") <= target_size_mb <= MAX_UPLOAD_MB):
+        raise JobError(f"Target size must be between 0.03 MB and {MAX_UPLOAD_MB} MB.")
+    if operation != "compress" or compression != "target":
+        target_size_mb = Decimal(0)
+    return preset, selected_presets, enhance, operation, compression, target_size_mb
+
+
 @app.post("/api/upload")
 def upload(ticket=None, *, prepared_source=None, prepared_form=None, group_id=None):
     # Apply admission limits before Flask reads the multipart body.
@@ -1312,37 +1352,15 @@ def upload(ticket=None, *, prepared_source=None, prepared_form=None, group_id=No
     form = prepared_form if prepared_form is not None else request.form
     video = request.files.get("video") if prepared_source is None else None
     filename = form.get("filename", "") if prepared_source is not None else (video.filename if video else "")
-    preset = form.get("preset", "720p")
-    selected_presets = [p for p in form.get("presets", "").split(",") if p]
-    if not selected_presets:
-        selected_presets = [preset]
-    enhance = form.get("enhance", "false").lower() in ("1", "true", "yes", "on")
-    operation = form.get("operation", "convert")
-    compression = form.get("compression", "balanced")
-    try:
-        target_value = form.get("target_size_mb", "0") or "0"
-        target_size_mb = Decimal(target_value)
-        if not target_size_mb.is_finite():
-            raise ValueError("Non-finite size")
-    except (InvalidOperation, ValueError):
-        return jsonify(error="Target size must be a valid number of megabytes."), 400
     owner_key = form.get("owner_key", "")
     if len(owner_key) < OWNER_KEY_MIN_LENGTH:
         return jsonify(error="Your browser session key is missing. Refresh the page and try again."), 400
     if not filename:
         return jsonify(error="Choose a video first."), 400
-    if preset not in PRESETS or any(p not in PRESETS for p in selected_presets):
-        return jsonify(error="Choose valid output quality presets."), 400
-    if len(set(selected_presets)) != len(selected_presets):
-        return jsonify(error="Duplicate output quality selections are not allowed."), 400
-    if operation == "compress":
-        selected_presets = [preset]
-    if operation not in ("convert", "compress"):
-        return jsonify(error="Choose a valid operation."), 400
-    if operation == "compress" and compression not in ("light", "balanced", "strong", "target"):
-        return jsonify(error="Choose a valid compression profile."), 400
-    if operation == "compress" and compression == "target" and not (Decimal("0.03") <= target_size_mb <= MAX_UPLOAD_MB):
-        return jsonify(error=f"Target size must be between 0.03 MB and {MAX_UPLOAD_MB} MB."), 400
+    try:
+        preset, selected_presets, enhance, operation, compression, target_size_mb = conversion_settings(form)
+    except JobError as error:
+        return jsonify(error=str(error)), 400
     extension = Path(filename).suffix.lower()
     if extension not in ALLOWED:
         return jsonify(error="Only MP4, MOV and MKV files are supported."), 400
@@ -1358,7 +1376,7 @@ def upload(ticket=None, *, prepared_source=None, prepared_form=None, group_id=No
         return jsonify(error="Browser session key mismatch."), 403
     upload_id = group_id or ticket or uuid.uuid4().hex[:10]
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(filename).name)
-    if durable_media and len(safe_name) > 160:
+    if len(safe_name) > 160:
         safe_name = Path(safe_name).stem[:150] + extension
     original_source = prepared_source if prepared_source is not None else UPLOADS / f"{uuid.uuid4().hex[:10]}_{safe_name}"
     if prepared_source is None:
@@ -1381,7 +1399,7 @@ def upload(ticket=None, *, prepared_source=None, prepared_form=None, group_id=No
         original_source.unlink(missing_ok=True)
         return jsonify(error="The file could not be recognized as a valid video."), 400
 
-    if details["duration"] > MAX_VIDEO_DURATION_SECONDS:
+    if details.get("duration_exact", details["duration"]) > MAX_VIDEO_DURATION_SECONDS:
         original_source.unlink(missing_ok=True)
         return jsonify(error=f"Videos longer than {MAX_VIDEO_DURATION_SECONDS // 60} minutes are not currently supported."), 400
 
@@ -1421,7 +1439,7 @@ def upload(ticket=None, *, prepared_source=None, prepared_form=None, group_id=No
     # Reserve capacity and create every sibling job in one critical section. This prevents
     # simultaneous uploads (or a multi-quality upload near the limit) from overfilling the queue.
     with lock:
-        if group_id is not None and (owner_hash, group_id) in chunk_cancelled:
+        if group_id is not None and upload_cancelled_locked((owner_hash, group_id)):
             original_source.unlink(missing_ok=True)
             durable_delete("src", original_source)
             return jsonify(error="Upload cancelled."), 409
@@ -1513,6 +1531,22 @@ def chunk_identity(upload_id, extension):
     return (owner, owner_hash, source, file_key("src", source)), None
 
 
+def upload_cancelled_locked(group):
+    now = time.monotonic()
+    for key, expiry in list(chunk_cancelled.items()):
+        if expiry <= now:
+            chunk_cancelled.pop(key, None)
+    return group in chunk_cancelled
+
+
+def mark_upload_cancelled_locked(group):
+    upload_cancelled_locked(group)
+    chunk_cancelled.pop(group, None)
+    if len(chunk_cancelled) >= MAX_CANCELLED_UPLOADS:
+        chunk_cancelled.pop(next(iter(chunk_cancelled)))
+    chunk_cancelled[group] = time.monotonic() + UPLOAD_RATE_WINDOW_SECONDS
+
+
 def chunk_jobs_locked(owner_hash, upload_id):
     return [job_snapshot_locked(job) for job in jobs.values()
             if job.get("group_id") == upload_id and hmac.compare_digest(job.get("owner_hash", ""), owner_hash)]
@@ -1524,7 +1558,10 @@ def begin_chunked_upload(upload_id, extension):
     if error:
         return error
     owner, owner_hash, source, key = identity
+    group = (owner_hash, upload_id)
     with lock:
+        if upload_cancelled_locked(group):
+            return jsonify(error="Upload cancelled. Start a new upload."), 409
         already = chunk_jobs_locked(owner_hash, upload_id)
         if already:
             return jsonify(jobs=already, admitted=True)
@@ -1545,8 +1582,16 @@ def begin_chunked_upload(upload_id, extension):
     accepted_fields = {"preset", "presets", "operation", "compression", "target_size_mb", "enhance"}
     if any(field not in accepted_fields or not isinstance(value, str) or len(value) > 80 for field, value in fields.items()):
         return jsonify(error="Invalid conversion settings."), 400
+    try:
+        conversion_settings(fields)
+    except JobError as error:
+        return jsonify(error=str(error)), 400
     metadata = {"owner_hash": owner_hash, "filename": name, "fields": dict(sorted(fields.items()))}
     info = durable_media.open_file(key, size, metadata)
+    with lock:
+        if upload_cancelled_locked(group):
+            durable_media.delete_file(key)
+            return jsonify(error="Upload cancelled. Start a new upload."), 409
     return jsonify(part_bytes=info["part_bytes"], parts=info["parts"], ready=info["ready"])
 
 
@@ -1556,12 +1601,15 @@ def receive_chunk(upload_id, extension, index):
     if error:
         return error
     _, owner_hash, _, key = identity
-    info = durable_media.file_info(key)
-    if not info or info["metadata"].get("owner_hash") != owner_hash:
-        return jsonify(error="Upload not found."), 404
-    size = min(PART_BYTES, info["size"] - index * PART_BYTES)
+    with lock:
+        if upload_cancelled_locked((owner_hash, upload_id)):
+            return jsonify(error="Upload cancelled. Start a new upload."), 409
+    # The private Worker uses the owner-derived key and independently verifies
+    # the exact part length against its reservation. Avoid another storage
+    # round trip for every chunk.
+    size = request.content_length
     sha = request.headers.get("X-Part-SHA256", "")
-    if size <= 0 or request.content_length != size or not re.fullmatch(r"[0-9a-f]{64}", sha):
+    if size is None or not 0 < size <= PART_BYTES or index >= (MAX_UPLOAD_BYTES + PART_BYTES - 1) // PART_BYTES or not re.fullmatch(r"[0-9a-f]{64}", sha):
         return jsonify(error="Invalid part length or checksum."), 400
     data = request.stream.read(size + 1)
     if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
@@ -1578,6 +1626,8 @@ def finish_chunked_upload(upload_id, extension):
     owner, owner_hash, source, key = identity
     group = (owner_hash, upload_id)
     with lock:
+        if upload_cancelled_locked(group):
+            return jsonify(error="Upload cancelled. Start a new upload."), 409
         already = chunk_jobs_locked(owner_hash, upload_id)
         if already:
             return jsonify({**already[0], "jobs": already}), 200
@@ -1596,11 +1646,14 @@ def finish_chunked_upload(upload_id, extension):
             return jsonify(error="The upload could not be restored."), 503
         metadata = info["metadata"]
         fields = {**metadata["fields"], "filename": metadata["filename"], "owner_key": owner}
-        return upload(prepared_source=source, prepared_form=fields, group_id=upload_id)
+        response = app.make_response(upload(prepared_source=source, prepared_form=fields, group_id=upload_id))
+        # Terminal validation errors do not need to reserve storage until expiry.
+        if response.status_code in (400, 413, 422):
+            durable_delete("src", source)
+        return response
     finally:
         with lock:
             chunk_finalizing.discard(group)
-            chunk_cancelled.discard(group)
             if source.name not in source_refcounts:
                 source.unlink(missing_ok=True)
 
@@ -1613,8 +1666,7 @@ def cancel_chunked_upload(upload_id, extension):
     _, owner_hash, source, key = identity
     group = (owner_hash, upload_id)
     with lock:
-        if group in chunk_finalizing:
-            chunk_cancelled.add(group)
+        mark_upload_cancelled_locked(group)
         siblings = [job["id"] for job in chunk_jobs_locked(owner_hash, upload_id)
                     if job["status"] in ("Queued", "Processing")]
         if source.name not in source_refcounts:

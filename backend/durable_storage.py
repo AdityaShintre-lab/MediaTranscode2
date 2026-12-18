@@ -3,6 +3,7 @@ import hashlib
 import os
 import shutil
 import time
+import threading
 import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -37,6 +38,10 @@ class SiteStorage:
             raise StorageError("Private storage requires server-only credentials.")
         self.url = url.rstrip("/") + "/internal"
         self.headers = {"X-Storage-Secret": secret}
+        self._connections = threading.local()
+        # Bounded lock striping coalesces concurrent Range/download hydration without
+        # retaining an unbounded table of file locks.
+        self._restore_locks = [threading.Lock() for _ in range(32)]
         if token:
             self.headers["OAI-Sites-Authorization"] = "Bearer " + token
         self.epoch = uuid.uuid4().hex
@@ -50,9 +55,11 @@ class SiteStorage:
                    allow_local=os.environ.get("SITE_STORAGE_LOCAL_TEST") == "1")
 
     def _request(self, method, route, *, binary=False, retry=True, **kwargs):
+        if not hasattr(self._connections, "session"):
+            self._connections.session = requests.Session()
         for attempt in range(2 if retry else 1):
             try:
-                with requests.request(method, self.url + route, headers=self.headers, timeout=(10, 60),
+                with self._connections.session.request(method, self.url + route, headers=self.headers, timeout=(10, 60),
                                       allow_redirects=False, **kwargs) as response:
                     if response.ok and response.status_code < 300:
                         return response.content if binary else response.json()
@@ -120,6 +127,11 @@ class SiteStorage:
             self.complete(key)
 
     def restore(self, key, destination):
+        # Several browser Range requests may arrive together after an instance restart.
+        with self._restore_locks[int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % len(self._restore_locks)]:
+            return self._restore(key, destination)
+
+    def _restore(self, key, destination):
         destination = Path(destination)
         info = self.file_info(key)
         if not info or not info["ready"]:

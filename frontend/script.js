@@ -13,18 +13,30 @@ const browserOutputs = new Map();
 const MAX_BROWSER_BYTES = 128 * 1024 * 1024;
 const $ = (id) => document.getElementById(id);
 const OWNER_KEY_STORAGE = "mediatranscode-owner-key";
+const memoryStorage = new Map();
+const memoryAdapter = {
+  getItem: key => memoryStorage.get(key) ?? null,
+  setItem: (key, value) => memoryStorage.set(key, value),
+  removeItem: key => memoryStorage.delete(key),
+};
+function usableStorage(name) {
+  try {
+    const storage = window[name];
+    storage.setItem("mediatranscode-storage-check", "1");
+    storage.removeItem("mediatranscode-storage-check");
+    return storage;
+  } catch { return null; }
+}
+const session = usableStorage("sessionStorage");
+const resumeStorage = window.MEDIATRANSCODE_RESUMABLE === true ? usableStorage("localStorage") || session || memoryAdapter : session || memoryAdapter;
 function getOwnerKey() {
-  let storage = sessionStorage;
-  if (window.MEDIATRANSCODE_RESUMABLE === true) {
-    try { localStorage.getItem(OWNER_KEY_STORAGE); storage = localStorage; } catch {}
-  }
-  let key = storage.getItem(OWNER_KEY_STORAGE) || sessionStorage.getItem(OWNER_KEY_STORAGE);
-  if (!key) {
+  let key = resumeStorage.getItem(OWNER_KEY_STORAGE) || session?.getItem(OWNER_KEY_STORAGE);
+  if (!key || !/^[a-f0-9]{64}$/.test(key)) {
     const bytes = new Uint8Array(32);
     crypto.getRandomValues(bytes);
     key = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
   }
-  storage.setItem(OWNER_KEY_STORAGE, key);
+  try { resumeStorage.setItem(OWNER_KEY_STORAGE, key); } catch {}
   return key;
 }
 const ownerKey = getOwnerKey();
@@ -48,10 +60,7 @@ const browserOnly = window.MEDIATRANSCODE_BROWSER_ONLY === true;
 // readable message, so an HTML error page can never reach JSON.parse again.
 async function uploadJson(form, onProgress) {
   if (window.MEDIATRANSCODE_RESUMABLE === true) {
-    let storage;
-    try { storage = localStorage; storage.getItem(OWNER_KEY_STORAGE); }
-    catch { storage = sessionStorage; }
-    const task = startResumableUpload(API_BASE, form, ownerKey, onProgress, storage);
+    const task = startResumableUpload(API_BASE, form, ownerKey, onProgress, resumeStorage);
     activeUpload = {abort: task.abort};
     return task.result;
   }
@@ -143,7 +152,7 @@ function toast(message) {
   toastTimer = setTimeout(() => $("toast").classList.remove("show"), 2600);
 }
 
-async function checkHealth() {
+async function checkHealth(attempt = 0) {
   const dot = $("health-dot"), text = $("health-text");
   if (!dot || !text) return;
   if (browserOnly) {
@@ -164,6 +173,7 @@ async function checkHealth() {
   } catch {
     dot.className = "online-dot off";
     text.textContent = "Server offline or waking";
+    if (attempt < 3 && !document.hidden) setTimeout(() => checkHealth(attempt + 1), 3000 * (attempt + 1));
   }
 }
 checkHealth();
@@ -248,17 +258,11 @@ function renderJobs(force = false) {
 }
 
 async function getMediaToken(id, signal) {
-  const response = await fetch(apiUrl("/api/jobs/" + encodeURIComponent(id) + "/media-token"), {
-    method: "POST",
-    headers: {"X-Owner-Key": ownerKey},
-    signal,
+  const data = await apiJson("/api/jobs/" + encodeURIComponent(id) + "/media-token", {
+    method: "POST", headers: {"X-Owner-Key": ownerKey}, signal,
   });
-  if (!response.ok) {
-    let message = "Could not authorize video access.";
-    try { message = (await response.json()).error || message; } catch {}
-    throw new Error(message);
-  }
-  return (await response.json()).token;
+  if (typeof data.token !== "string") throw new Error("Could not authorize video access.");
+  return data.token;
 }
 
 function outputFilename(job) {
@@ -275,20 +279,6 @@ function triggerDownloadUrl(url, job) {
   anchor.click();
   anchor.remove();
   trackUsage("video-download-started");
-}
-
-async function fetchOutput(id, action, signal) {
-  if (browserOutputs.has(id)) return browserOutputs.get(id);
-  const response = await fetch(apiUrl("/api/" + action + "/" + encodeURIComponent(id)), {
-    headers: {"X-Owner-Key": ownerKey},
-    signal,
-  });
-  if (!response.ok) {
-    let message = action === "preview" ? "Could not load the video for review." : "Download failed.";
-    try { message = (await response.json()).error || message; } catch {}
-    throw new Error(message);
-  }
-  return response.blob();
 }
 
 function saveOutput(blob, job) {
@@ -355,14 +345,23 @@ reviewVideo.addEventListener("error", () => {
 reviewDialog.addEventListener("close", () => {
   if (!reviewDialog.open) clearReview();
 });
-reviewDownload.addEventListener("click", () => {
+reviewDownload.addEventListener("click", async () => {
   if (!activeReview?.job) return;
   if (activeReview.blob) {
     saveOutput(activeReview.blob, activeReview.job);
     return;
   }
   if (activeReview.token) {
-    triggerDownloadUrl(apiUrl("/api/download/" + encodeURIComponent(activeReview.job.id) + "?token=" + encodeURIComponent(activeReview.token)), activeReview.job);
+    const review = activeReview;
+    reviewDownload.disabled = true;
+    try {
+      const token = await getMediaToken(review.job.id, review.controller.signal);
+      if (activeReview === review) triggerDownloadUrl(apiUrl("/api/download/" + encodeURIComponent(review.job.id) + "?token=" + encodeURIComponent(token)), review.job);
+    } catch (error) {
+      if (activeReview === review) reviewStatus.textContent = error.message;
+    } finally {
+      if (activeReview === review) reviewDownload.disabled = false;
+    }
   }
 });
 
@@ -671,6 +670,7 @@ $("upload-form").addEventListener("submit", async event => {
 $("cancel-upload").addEventListener("click", () => activeUpload?.abort());
 
 let polling = false;
+let initialPollFailures = 0;
 const hasActiveJobs = () => [...jobs.values()].some(job => job.status === "Queued" || job.status === "Processing");
 async function pollJobs() {
   if (browserOnly || polling) return;
@@ -678,15 +678,19 @@ async function pollJobs() {
   try {
     const started = Date.now();
     const latest = await apiJson("/api/jobs", {headers: {"X-Owner-Key": ownerKey}});
+    initialPollFailures = 0;
     // A restarted server forgets its queue; don't leave those jobs spinning forever.
     // (Only judge jobs that existed before this poll began; a poll that started earlier can't list them.)
     const known = new Set(latest.map(job => job.id));
     jobs.forEach(job => {
-      if (!known.has(job.id) && (job.localAdded ?? 0) < started && (job.status === "Queued" || job.status === "Processing")) {
-        job.status = "Failed";
-        job.error = "The server restarted and lost this job. Please upload the file again.";
+      if (!known.has(job.id) && (job.localAdded ?? 0) < started && !browserOutputs.has(job.id)) {
+        if (job.status === "Queued" || job.status === "Processing") {
+          job.status = "Failed";
+          job.error = "The server restarted and lost this job. Please upload the file again.";
+        } else if (window.MEDIATRANSCODE_RESUMABLE === true) jobs.delete(job.id);
       }
     });
+    for (const id of deletedJobs) if (!known.has(id)) deletedJobs.delete(id);
     latest.forEach(job => {
       const previous = jobs.get(job.id);
       if (deletedJobs.has(job.id) || (previous?.localAdded ?? 0) > started) return;
@@ -697,20 +701,24 @@ async function pollJobs() {
     });
     renderJobs();
     if (hasActiveJobs()) {
-      setTimeout(() => { polling = false; pollJobs(); }, 1200);
+      setTimeout(() => { polling = false; pollJobs(); }, document.hidden ? 6000 : 1200);
       return;
     }
   } catch (error) {
     console.error(error);
     // Server asleep or briefly unreachable: keep trying while something is still converting.
-    if (hasActiveJobs()) {
-      setTimeout(() => { polling = false; pollJobs(); }, 4000);
+    if (hasActiveJobs() || (!document.hidden && initialPollFailures++ < 3)) {
+      setTimeout(() => { polling = false; pollJobs(); }, hasActiveJobs() ? 4000 : 4000 * initialPollFailures);
       return;
     }
   }
   polling = false;
 }
 pollJobs();
+window.addEventListener("online", () => { initialPollFailures = 0; checkHealth(); pollJobs(); });
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !browserOnly) { initialPollFailures = 0; checkHealth(); pollJobs(); }
+});
 
 // Workspace content presses in as it enters the viewport, one note per element.
 (function initContentReveals(){

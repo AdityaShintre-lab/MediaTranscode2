@@ -7,6 +7,8 @@ const root = fileURLToPath(new URL(".", import.meta.url));
 const dist = resolve(root, "dist");
 const preview = process.env.MEDIATRANSCODE_PREVIEW === "1" || process.env.VERCEL_ENV === "preview";
 const rawPreviewApi = preview ? process.env.MEDIATRANSCODE_PREVIEW_API_BASE || "" : "";
+const sameOriginPreview = preview && process.env.MEDIATRANSCODE_PREVIEW_SAME_ORIGIN === "1";
+if (sameOriginPreview && rawPreviewApi) throw new Error("Choose either a same-origin gateway or a separate staging URL.");
 const previewUrl = rawPreviewApi ? new URL(rawPreviewApi) : null;
 if (previewUrl && (previewUrl.protocol !== "https:" || previewUrl.username || previewUrl.password ||
     previewUrl.pathname !== "/" || previewUrl.search || previewUrl.hash ||
@@ -14,6 +16,7 @@ if (previewUrl && (previewUrl.protocol !== "https:" || previewUrl.username || pr
   throw new Error("Use a separate HTTPS staging origin, never the production API.");
 }
 const previewApi = previewUrl?.origin || "";
+const serverPreview = Boolean(previewApi || sameOriginPreview);
 
 export default defineConfig({
   root,
@@ -49,8 +52,8 @@ export default defineConfig({
       const config = preview ? [
         `window.MEDIATRANSCODE_API_BASE = ${JSON.stringify(previewApi)};`,
         "window.MEDIATRANSCODE_PREVIEW = true;",
-        `window.MEDIATRANSCODE_BROWSER_ONLY = ${!previewApi};`,
-        `window.MEDIATRANSCODE_RESUMABLE = ${Boolean(previewApi && process.env.MEDIATRANSCODE_RESUMABLE === "1")};`,
+        `window.MEDIATRANSCODE_BROWSER_ONLY = ${!serverPreview};`,
+        `window.MEDIATRANSCODE_RESUMABLE = ${Boolean(serverPreview && process.env.MEDIATRANSCODE_RESUMABLE === "1")};`,
         "window.MEDIATRANSCODE_ANALYTICS_ALLOWED = false;",
         "window.MEDIATRANSCODE_GOATCOUNTER_SITE = '';",
       ].join("\n") : await readFile(resolve(root, "config.js"), "utf8");

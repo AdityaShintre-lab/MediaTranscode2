@@ -49,11 +49,15 @@ async function guardedChanges(db, epoch, statements) {
   requireThat(result.at(-1).results[0]?.epoch === epoch, 409, "Processor generation is no longer current.");
   return result;
 }
-async function deleteFile(env, epoch, key) {
+async function deleteFile(env, epoch, key, {version, cutoff} = {}) {
   const db = env.DB;
   const row = await file(db, key);
-  if (!row) return;
-  await guardedChanges(db, epoch, [db.prepare(`UPDATE files SET state='deleting' WHERE key=? AND ${GUARD}`).bind(key, epoch)]);
+  if (!row || (version && row.version !== version)) return false;
+  const [marked] = await guardedChanges(db, epoch, [
+    db.prepare(`UPDATE files SET state='deleting' WHERE key=? AND version=? AND ${GUARD}
+      AND (? IS NULL OR state='deleting' OR updated_at<?)`).bind(key, row.version, epoch, cutoff ?? null, cutoff ?? null)
+  ]);
+  if (!marked.meta.changes) return false;
   let cursor;
   do {
     await requireEpoch(db, epoch);
@@ -62,9 +66,11 @@ async function deleteFile(env, epoch, key) {
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
   await guardedChanges(db, epoch, [
-    db.prepare(`DELETE FROM parts WHERE key=? AND ${GUARD}`).bind(key, epoch),
-    db.prepare(`DELETE FROM files WHERE key=? AND version=? AND ${GUARD}`).bind(key, row.version, epoch),
+    db.prepare(`DELETE FROM parts WHERE key=? AND ${GUARD} AND EXISTS
+      (SELECT 1 FROM files WHERE key=? AND version=? AND state='deleting')`).bind(key, epoch, key, row.version),
+    db.prepare(`DELETE FROM files WHERE key=? AND version=? AND state='deleting' AND ${GUARD}`).bind(key, row.version, epoch),
   ]);
+  return true;
 }
 
 async function dispatch(request, env) {
@@ -129,6 +135,10 @@ async function dispatch(request, env) {
     }
     const row = await file(db, key);
     requireThat(row && row.size === size && row.metadata === payload && row.state !== "deleting", 409, "File reservation does not match.");
+    const [touched] = await guardedChanges(db, epoch, [
+      db.prepare(`UPDATE files SET updated_at=? WHERE key=? AND version=? AND state!='deleting' AND ${GUARD}`).bind(now(), key, row.version, epoch)
+    ]);
+    requireThat(touched.meta.changes > 0, 409, "File reservation was replaced.");
     return json(await info(db, key));
   }
   const key = url.searchParams.get("key");
@@ -195,20 +205,23 @@ async function dispatch(request, env) {
     requireThat(row && row.state !== 'deleting', 404, "File not found.");
     const result = await db.prepare("SELECT COUNT(*) AS n,COALESCE(SUM(bytes),0) AS bytes FROM parts WHERE key=? AND ready=1").bind(key).first();
     requireThat(result.n === Math.ceil(row.size/PART_BYTES) && result.bytes === row.size, 409, "Not all parts have been uploaded.");
-    await guardedChanges(db, epoch, [db.prepare(`UPDATE files SET state='ready',updated_at=? WHERE key=? AND version=? AND ${GUARD}`).bind(now(), key, row.version, epoch)]);
+    const [completed] = await guardedChanges(db, epoch, [
+      db.prepare(`UPDATE files SET state='ready',updated_at=? WHERE key=? AND version=? AND state!='deleting' AND ${GUARD}`).bind(now(), key, row.version, epoch)
+    ]);
+    requireThat(completed.meta.changes > 0, 409, "File reservation was replaced.");
     return json(await info(db, key));
   }
   if (path === "/internal/collect" && method === "POST") {
     const {protected_keys} = await bodyJson(request, 100000);
     requireThat(Array.isArray(protected_keys) && protected_keys.every(key => KEY.test(key)) && protected_keys.length <= 500, 400, "Invalid retained file list.");
     const keep = new Set(protected_keys);
-    const {results} = await db.prepare("SELECT key, state, updated_at FROM files ORDER BY updated_at").all();
+    const cutoff = now()-24*3600;
+    const {results} = await db.prepare("SELECT key, version, state, updated_at FROM files ORDER BY updated_at").all();
     let removed = 0;
     for (const row of results) {
       if (removed >= 20) break;
-      if (!keep.has(row.key) && (row.state === "deleting" || row.updated_at < now()-24*3600)) {
-        await deleteFile(env, epoch, row.key);
-        removed++;
+      if (!keep.has(row.key) && (row.state === "deleting" || row.updated_at < cutoff)) {
+        if (await deleteFile(env, epoch, row.key, {version: row.version, cutoff})) removed++;
       }
     }
     return json({removed});

@@ -45,6 +45,40 @@ class MediaTranscodeAPITests(unittest.TestCase):
             self.assertEqual(self.client.get("/api/health").status_code, 200)
             self.assertEqual(self.client.get("/api/download/unknown").status_code, 404)
 
+    def test_private_gateway_requires_server_secret_even_with_forged_origin(self):
+        headers = {"X-Owner-Key": self.owner_key, "Origin": "https://preview.example"}
+        secret = "a" * 64
+        with patch("backend.app.STAGING_PREVIEW", True), patch("backend.app.STAGING_GATEWAY_SECRET", secret), patch(
+            "backend.app.origin_allowed", side_effect=lambda origin: origin == "https://preview.example"
+        ):
+            for path in ("/api/jobs", "/api/download/unknown", "/api/preview/unknown"):
+                self.assertEqual(self.client.get(path, headers=headers).status_code, 403)
+            self.assertEqual(self.client.get("/api/jobs", headers={**headers, "X-Preview-Gateway": "wrong"}).status_code, 403)
+            self.assertEqual(self.client.get("/api/jobs", headers={**headers, "X-Preview-Gateway": secret}).status_code, 200)
+            self.assertEqual(self.client.get("/api/health").status_code, 200)
+
+    def test_invalid_media_token_does_not_raise(self):
+        response = self.client.get("/api/download/unknown", query_string={"token": "9999999999.☃"})
+        self.assertEqual(response.status_code, 404)
+
+    def test_chunked_cancel_before_late_reservation(self):
+        route = "/api/chunked-uploads/" + "7" * 32 + "/mp4"
+        headers = {"X-Owner-Key": self.owner_key}
+        metadata = {"filename": "file.mp4", "size": 12, "fields": {"preset": "480p"}}
+        with patch("backend.app.durable_media") as storage, patch("backend.app.chunk_cancelled", {}):
+            self.assertEqual(self.client.delete(route, headers=headers).status_code, 200)
+            self.assertEqual(self.client.post(route, headers=headers, json=metadata).status_code, 409)
+            self.assertEqual(self.client.post(route + "/finish", headers=headers).status_code, 409)
+            storage.open_file.assert_not_called()
+
+    def test_chunked_reservation_rejects_invalid_settings_before_storage(self):
+        route = "/api/chunked-uploads/" + "8" * 32 + "/mp4"
+        headers = {"X-Owner-Key": self.owner_key}
+        metadata = {"filename": "file.mp4", "size": 12, "fields": {"preset": "8k"}}
+        with patch("backend.app.durable_media") as storage:
+            self.assertEqual(self.client.post(route, headers=headers, json=metadata).status_code, 400)
+            storage.open_file.assert_not_called()
+
     def test_oversized_compression_is_rejected_before_queueing(self):
         with patch("backend.app.COMPRESSION_MEMORY_PROFILE", True), patch(
             "backend.app.video_info", return_value={"duration": 10, "width": 3840, "height": 2160}

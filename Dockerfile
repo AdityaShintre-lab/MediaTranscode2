@@ -24,5 +24,5 @@ ENV PYTHONUNBUFFERED=1
 # ONE worker on purpose: job progress lives in this process's memory, so a second worker
 # process would not see jobs created by the first. Threads give concurrent requests
 # (polling while an upload is in progress) inside that single process.
-# Render supplies $PORT; 10000 is only the fallback.
-CMD ["sh", "-c", "exec gunicorn --chdir backend --bind 0.0.0.0:${PORT:-10000} --workers 1 --worker-class gthread --threads 8 --timeout 900 --graceful-timeout 30 --access-logfile - app:app"]
+# Render supplies $PORT; 10000 is only the fallback. Never log query strings containing media tokens.
+CMD ["sh", "-c", "exec gunicorn --chdir backend --bind 0.0.0.0:${PORT:-10000} --workers 1 --worker-class gthread --threads 8 --timeout 900 --graceful-timeout 30 --access-logfile - --access-logformat '%(h)s %(m)s %(U)s %(s)s %(b)s %(L)s' app:app"]
