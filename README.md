@@ -4,6 +4,10 @@ Convert and compress videos in your browser with a local Flask server and FFmpeg
 
 Start here to try the standalone converter. [MediaTranscode](https://github.com/AdityaShintre-lab/MediaTranscode) contains the original team project, a separate FastAPI and React app for managing video assets and transcoding jobs.
 
+## Contributing
+
+See the [contribution guide](CONTRIBUTING.md) for local setup, tests, and pull requests. Browse [open issues](https://github.com/AdityaShintre-lab/MediaTranscode2/issues) for a place to start.
+
 ## Windows quickstart
 
 Install Git, Python 3 and FFmpeg. Make sure `ffmpeg` and `ffprobe` are available in PowerShell. Then clone the repo and start the local server.
