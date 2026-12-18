@@ -13,7 +13,9 @@ async function compare(source, output) {
     assert.deepEqual(await readFile(source), await readFile(output), `Build changed ${source}`);
   }
 }
-for (const file of ['index.html', 'privacy.html', 'terms.html']) await compare(resolve(root, file), resolve(dist, file));
+for (const file of ['index.html', 'privacy.html', 'terms.html', 'compress-video-to-size.html']) {
+  await compare(resolve(root, file), resolve(dist, file));
+}
 for (const file of ['style.css', 'cinema.css', 'fonts', 'media', 'vendor']) await compare(resolve(root, file), resolve(dist, 'assets', file));
 assert.ok((await stat(resolve(dist, 'assets/script.js'))).size > 0);
 assert.ok((await stat(resolve(dist, 'assets/js/intro-entry.js'))).size > 0);

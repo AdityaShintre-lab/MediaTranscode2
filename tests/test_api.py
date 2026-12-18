@@ -390,7 +390,9 @@ class MediaTranscodeAPITests(unittest.TestCase):
 
     @unittest.skipUnless(SERVE_FRONTEND, "Frontend is disabled")
     def test_public_frontend_files_are_served(self):
-        for path in ("/privacy.html", "/terms.html", "/robots.txt", "/sitemap.xml"):
+        for path in (
+            "/privacy.html", "/terms.html", "/compress-video-to-size.html", "/robots.txt", "/sitemap.xml",
+        ):
             with self.subTest(path=path), self.client.get(path) as response:
                 self.assertEqual(response.status_code, 200)
                 if path.endswith(".html"):

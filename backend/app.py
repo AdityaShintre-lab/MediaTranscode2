@@ -1256,6 +1256,7 @@ if SERVE_FRONTEND:
 
     @app.get("/privacy.html")
     @app.get("/terms.html")
+    @app.get("/compress-video-to-size.html")
     @app.get("/robots.txt")
     @app.get("/sitemap.xml")
     def public_file():
