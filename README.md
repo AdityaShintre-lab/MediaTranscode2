@@ -1,12 +1,14 @@
 # MediaTranscode2
 
-Convert and compress videos in your browser with a local Flask server and FFmpeg. Upload an MP4, MOV or MKV, track the job, and download an MP4 at 1080p, 720p or 480p.
+MediaTranscode2 is an open-source video converter and compressor. Guests can convert MP4, MOV, and MKV files, preview the result, and download an MP4 at 1080p, 720p, or 480p. Supported conversions run on your device using WebCodecs. Server conversions use Flask and FFmpeg.
 
-Start here to try the standalone converter. [MediaTranscode](https://github.com/AdityaShintre-lab/MediaTranscode) contains the original team project, a separate FastAPI and React app for managing video assets and transcoding jobs.
+[Try the live converter](https://mediatranscode.vercel.app/) · [Find a first contribution](https://github.com/AdityaShintre-lab/MediaTranscode2/contribute)
+
+[MediaTranscode](https://github.com/AdityaShintre-lab/MediaTranscode) contains the original team project, a separate FastAPI and React app for managing video assets and transcoding jobs.
 
 ## Contributing
 
-See the [contribution guide](CONTRIBUTING.md) for local setup, tests, and pull requests. Browse [open issues](https://github.com/AdityaShintre-lab/MediaTranscode2/issues) for a place to start.
+Start with a [good first issue](https://github.com/AdityaShintre-lab/MediaTranscode2/labels/good%20first%20issue). Current starter tasks cover [keyboard accessibility testing](https://github.com/AdityaShintre-lab/MediaTranscode2/issues/29), [Windows startup troubleshooting](https://github.com/AdityaShintre-lab/MediaTranscode2/issues/28), and [verifying the macOS quickstart](https://github.com/AdityaShintre-lab/MediaTranscode2/issues/27). The [contribution guide](CONTRIBUTING.md) covers local setup, tests, and pull requests.
 
 ## Windows quickstart
 
