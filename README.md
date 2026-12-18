@@ -119,3 +119,7 @@ The frontend can be hosted on Vercel and the backend (Flask + FFmpeg) on Render.
 MediaTranscode is being prepared for future use as a processing service that creator tools and other apps can call. The current public website API is **not yet a supported third-party developer API**: it uses browser-session ownership and in-memory jobs, so it is not suitable for external integrations or commercial workloads.
 
 The proposed API contract, integration phases, competitor categories, security requirements and release boundaries are documented in [API_INTEGRATION_ROADMAP.md](API_INTEGRATION_ROADMAP.md). The next production prerequisites are proper API-key authentication and tenant isolation, a durable database and object storage, and reliable worker processing. Webhooks and cloud/publishing integrations follow those foundations.
+
+## License
+
+MediaTranscode2’s original code is available under the [MIT License](LICENSE). Third-party libraries, fonts, and assets retain their respective licenses.
