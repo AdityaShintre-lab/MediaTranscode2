@@ -88,6 +88,15 @@ class FFmpegIntegrationTests(unittest.TestCase):
                     self.assertAlmostEqual(float(probe["format"]["duration"]), extra["verify_duration"], delta=0.35)
                     self.assertTrue(any(stream["codec_type"] == "audio" for stream in probe["streams"]))
                     self.assertNotEqual(latest[job_id]["encoder"], "copy")
+                if extra.get("verify_colors"):
+                    def pixel(at):
+                        return subprocess.check_output([
+                            "ffmpeg", "-v", "error", "-ss", str(at), "-i", str(output),
+                            "-frames:v", "1", "-vf", "scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"
+                        ], timeout=30)
+                    first, last = pixel(0.1), pixel(0.8)
+                    self.assertGreater(first[0], first[2] + 80)
+                    self.assertGreater(last[2], last[0] + 80)
                 if extra.get("verify_audio"):
                     self.assertEqual(self.audio_hash(output), extra["verify_audio"])
                 if extra.get("verify_cap_bytes"):
@@ -106,8 +115,27 @@ class FFmpegIntegrationTests(unittest.TestCase):
                 self.client.delete(f"/api/jobs/{job_id}", headers={"X-Owner-Key": self.owner})
 
     def test_trimmed_export_preserves_audio_and_selected_duration(self):
-        with patch("backend.app.checkpoint_shape", side_effect=AssertionError("trim must bypass checkpoints")):
+        with patch("backend.app.checkpoint_shape", side_effect=AssertionError("trim must bypass checkpoints")), \
+             patch("backend.app.run_ffmpeg", wraps=run_ffmpeg) as runner:
             self.run_upload({"preset": "720p", "trim_start": "0.5", "trim_end": "1.5", "verify_duration": 1.0})
+        self.assertTrue(any(abs(call.args[2] - 1_000_000) < 1 for call in runner.call_args_list))
+
+    def test_trimmed_export_starts_and_ends_at_requested_frames(self):
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as fixture:
+            path = fixture.name
+        try:
+            subprocess.run([
+                "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=320x240:d=1:r=24",
+                "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=1:r=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]", "-map", "2:a",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", path,
+            ], check=True, timeout=30)
+            with open(path, "rb") as source:
+                self.run_upload({"video_bytes": source.read(), "trim_start": "0.5", "trim_end": "1.5",
+                                 "verify_duration": 1.0, "verify_colors": True})
+        finally:
+            os.remove(path)
 
     def test_invalid_trim_ranges_are_rejected(self):
         for start, end in (("1.5", "0.5"), ("-1", "1"), ("0", "3"), ("NaN", "1")):
