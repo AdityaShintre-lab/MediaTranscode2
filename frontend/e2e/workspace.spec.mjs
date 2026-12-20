@@ -68,3 +68,15 @@ test('mobile navigation and the cinematic intro remain usable', async ({ page })
   await expect(page.locator('#library-page')).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+test('server excerpt controls submit a trimmed conversion', async ({ page }, testInfo) => {
+  await page.goto('/');
+  await page.locator('[data-page="upload"]').click();
+  await page.locator('#video-file').setInputFiles(await sample(testInfo));
+  await page.locator('#video-encoder').selectOption('server');
+  await page.locator('#trim-start').fill('0.2');
+  await page.locator('#trim-end').fill('0.8');
+  await page.locator('#upload-button').click();
+  await expect(page.locator('#queue-page')).toHaveClass(/active-page/);
+  await expect(page.locator('#queue-list .status.Done')).toHaveCount(1, { timeout: 45_000 });
+});
