@@ -515,9 +515,10 @@ function updateProcessingPath() {
   const enhancement = $("enhance-sharpness").checked && operation === "convert";
   const mixedAv1 = encoder === "av1" && qualities.length !== 1;
   const browserPossible = file && file.size <= browserInputLimit(encoder, navigator.deviceMemory, navigator.hardwareConcurrency) && !enhancement && !mixedAv1;
-  const message = encoder === "server" || (file && !browserPossible)
+  const message = encoder === "av1"
+    ? "AV1 will try this device only; unsupported files, browsers or mixed outputs cannot use the server."
+    : encoder === "server" || (file && !browserPossible)
     ? "This export will upload to the server."
-    : encoder === "av1" ? "This export will try this device; unsupported AV1 exports cannot use the server."
     : "This export will try this device first. File and browser checks may require a server upload.";
   $("form-message").textContent = message;
 }

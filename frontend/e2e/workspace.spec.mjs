@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, truncateSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 async function sample(testInfo) {
@@ -72,12 +72,24 @@ test('mobile navigation and the cinematic intro remain usable', async ({ page })
 test('processing path explains server-only choices before submission', async ({ page }, testInfo) => {
   await page.goto('/');
   await page.locator('[data-page="upload"]').click();
-  await page.locator('#video-file').setInputFiles(await sample(testInfo));
+  const samplePath = await sample(testInfo);
+  await page.locator('#video-file').setInputFiles(samplePath);
   await expect(page.locator('#form-message')).toContainText('try this device first');
   await page.locator('#video-encoder').selectOption('server');
   await expect(page.locator('#form-message')).toContainText('will upload to the server');
   await page.locator('#video-encoder').selectOption('auto');
   await page.locator('#enhance-sharpness').check();
+  await expect(page.locator('#form-message')).toContainText('will upload to the server');
+  await page.locator('#enhance-sharpness').uncheck();
+  await page.locator('input[name="quality"][value="480p"]').check();
+  await expect(page.locator('#form-message')).toContainText('try this device first');
+  await page.locator('#video-encoder').selectOption('av1');
+  await expect(page.locator('#form-message')).toContainText('mixed outputs cannot use the server');
+  await page.locator('#video-encoder').selectOption('auto');
+  await page.locator('input[name="quality"][value="480p"]').uncheck();
+  truncateSync(samplePath, 300 * 1024 * 1024);
+  await page.locator('#video-file').setInputFiles([]);
+  await page.locator('#video-file').setInputFiles(samplePath);
   await expect(page.locator('#form-message')).toContainText('will upload to the server');
 });
 
