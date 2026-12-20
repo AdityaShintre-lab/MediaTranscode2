@@ -484,6 +484,7 @@ const dropZone = $("drop-zone");
 fileInput.addEventListener("change", () => {
   const file = fileInput.files[0];
   $("file-picked").textContent = file ? `${file.name} · ${readableSize(file.size / 1024 / 1024)}` : "";
+  updateProcessingPath();
 });
 ["dragenter","dragover"].forEach(eventName => dropZone.addEventListener(eventName, event => {
   event.preventDefault(); dropZone.classList.add("dragging");
@@ -505,9 +506,27 @@ function updateOperationControls() {
   $("compression-controls").hidden = !isCompress;
   $("target-size-field").hidden = compressionSelect.value !== "target";
   $("upload-button").textContent = isCompress ? "Start compression" : "Start conversion";
+  updateProcessingPath();
+}
+function updateProcessingPath() {
+  const file = fileInput.files[0];
+  const encoder = $("video-encoder").value;
+  const qualities = selectedQuality();
+  const operation = operationSelect.value;
+  const enhancement = $("enhance-sharpness").checked && operation === "convert";
+  const mixedAv1 = encoder === "av1" && qualities.length !== 1;
+  const browserPossible = file && file.size <= browserInputLimit(encoder, navigator.deviceMemory, navigator.hardwareConcurrency) && !enhancement && !mixedAv1;
+  const message = encoder === "server" || (file && !browserPossible)
+    ? "This export will upload to the server."
+    : encoder === "av1" ? "This export will try this device; unsupported AV1 exports cannot use the server."
+    : "This export will try this device first. File and browser checks may require a server upload.";
+  $("form-message").textContent = message;
 }
 operationSelect.addEventListener("change", updateOperationControls);
 compressionSelect.addEventListener("change", updateOperationControls);
+$("video-encoder").addEventListener("change", updateProcessingPath);
+$("enhance-sharpness").addEventListener("change", updateProcessingPath);
+document.querySelectorAll('input[name="quality"]').forEach(input => input.addEventListener("change", updateProcessingPath));
 updateOperationControls();
 
 function encodeInBrowser(file, options, onProgress) {
@@ -580,6 +599,7 @@ $("upload-form").addEventListener("submit", async event => {
   form.append("enhance", $("enhance-sharpness").checked ? "true" : "false");
   try {
     let remaining = MAX_BROWSER_BYTES - [...browserOutputs.values()].reduce((sum, blob) => sum + blob.size, 0);
+    let fallbackReason = "Browser conversion could not finish";
     const requested = operation === "compress" ? [qualities[0] || "720p"] : qualities;
     const pending = [];
     if (encoder !== "server" && browserEligible) {
@@ -620,6 +640,7 @@ $("upload-form").addEventListener("submit", async event => {
         } catch (error) {
           if (error.name === "AbortError") throw error;
           console.debug("Browser conversion unavailable:", error.message);
+          fallbackReason = error.message || fallbackReason;
           if (encoder === "av1") throw new Error("This browser could not finish this AV1 export. Choose Automatic H.264 to use the server fallback.");
           sourceRequiresServer = needsServerForEntireSource(error.message);
           pending.push(preset);
@@ -635,6 +656,10 @@ $("upload-form").addEventListener("submit", async event => {
     } else pending.push(...qualities);
     if (encoder === "av1") throw new Error("Free some browser workspace by downloading and deleting a finished video, or choose H.264.");
     if (browserOnly) throw new Error("This preview supports on-device conversion only. Choose a compatible video or use the main website for server conversion.");
+    if (encoder === "auto" && browserEligible && !window.confirm(`${fallbackReason}. Upload this video to the server to finish the remaining outputs?`)) {
+      $("form-message").textContent = "Server upload cancelled. Completed on-device outputs remain in your library.";
+      return;
+    }
     form.append("preset", pending[0] || "720p");
     form.append("presets", pending.join(","));
     $("upload-button").textContent = "Uploading...";
