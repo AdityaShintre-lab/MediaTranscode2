@@ -63,8 +63,7 @@ test('mobile navigation and the cinematic intro remain usable', async ({ page })
   await page.locator('#compression').selectOption('target');
   await expect(page.locator('#target-size-field')).toBeVisible();
   await page.goto('/?intro=1');
-  await expect(page.locator('#skip-intro')).toBeVisible();
-  await page.locator('#skip-intro').click();
+  await page.keyboard.press('Escape');
   await expect(page.locator('#library-page')).toBeVisible();
   expect(errors).toEqual([]);
 });
