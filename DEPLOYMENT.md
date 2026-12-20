@@ -23,6 +23,26 @@ needs two things this repository now provides: the frontend must know the backen
 | **Large uploads** | The upload limit is 750 MB. While receiving a large file, the server may need about twice the input size in scratch space for the multipart buffer and saved copy, plus space for queued uploads and converted outputs. |
 | **One worker** | Job progress lives in the memory of one process. The Dockerfile therefore runs a single gunicorn worker with 8 threads. Do not raise `--workers` or scale to several instances without moving job state to a database or queue. |
 
+### Production health monitoring
+
+The GitHub Actions **Production health** workflow checks the public Vercel upload page
+and the Render `/api/health` endpoint hourly (and on manual dispatch). It is separate
+from **Draft code checks**, which tests the repository itself. GitHub scheduled runs
+can be delayed, so the monitor is not an uptime guarantee or a keep-alive mechanism.
+
+Render Free can return HTTP 502 (`no-deploy`) or 429
+(`hibernate-rate-limited`) before requests reach the app. The monitor retries transient
+responses with backoff, respects `Retry-After`, and gives the API up to 210 seconds to
+recover. A successful check still requires a working upload form and healthy FFmpeg
+and FFprobe JSON. A persistent outage or invalid health response fails the workflow
+and opens or retains an incident issue; the next healthy run closes it.
+
+If repeated runs still fail, inspect the HTTP status, routing header and request ID
+printed by the monitor, then check the Render service's Events, Deploys, and Logs.
+A live deployment can still be asleep or rate-limited on the Free plan. Do not
+repeatedly redeploy a healthy commit to wake it. Always-on production availability
+requires suitable hosting; this monitor cannot remove the Free plan's limitations.
+
 ## 1. Deploy the backend on Render
 
 1. Push this repository to GitHub (it must contain `Dockerfile` and `render.yaml` at the root).

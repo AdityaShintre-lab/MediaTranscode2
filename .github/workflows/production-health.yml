@@ -1,7 +1,8 @@
 name: Production health
 on:
   schedule:
-    - cron: "3,8,13,18,23,28,33,38,43,48,53,58 * * * *"
+    # Monitor availability rather than keeping free instances awake continuously.
+    - cron: "17 * * * *"
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,41 +13,15 @@ concurrency:
 jobs:
   check:
     if: github.event.repository.private == false
-    runs-on: ubuntu-latest
-    timeout-minutes: 4
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
     steps:
+      - uses: actions/checkout@v4
       - name: Check the live converter and conversion API
         id: probe
-        shell: bash
-        run: |
-          set -euo pipefail
-          probe_directory=$(mktemp -d)
-          trap 'rm -rf -- "$probe_directory"' EXIT
-          failed=0
-
-          if ! curl --fail --silent --show-error --max-time 20 --retry 1 \
-            --write-out 'Vercel frontend: HTTP %{http_code}, request ID %header{x-vercel-id}\n' \
-            --output "$probe_directory/page" https://mediatranscode.vercel.app/; then
-            echo '::error::The Vercel frontend did not return a successful response.'
-            failed=1
-          elif ! grep -q 'id="upload-form"' "$probe_directory/page"; then
-            echo '::error::The Vercel frontend response did not contain the upload form.'
-            failed=1
-          fi
-
-          if ! curl --fail --silent --show-error --max-time 70 --retry 1 \
-            --write-out 'Render API: HTTP %{http_code}, routing %header{x-render-routing}, request ID %header{rndr-id}\n' \
-            --output "$probe_directory/health" https://mediatranscode2-api.onrender.com/api/health; then
-            echo '::error::The Render API did not return a successful health response.'
-            failed=1
-          elif ! jq -e '.status == "ok" and .ffmpeg == true and .ffprobe == true' "$probe_directory/health"; then
-            echo '::error::The Render API response did not confirm healthy FFmpeg and FFprobe.'
-            failed=1
-          fi
-
-          exit "$failed"
+        run: python3 tools/production_health.py
       - name: Track an outage until recovery
-        if: always()
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (steps.probe.outcome == 'failure' || steps.probe.outcome == 'success') }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -57,7 +32,7 @@ jobs:
           title="Production health check failed"
           incident=$(gh issue list --author 'app/github-actions' --state open --search "\"$title\" in:title" --json number,title --jq '.[] | select(.title=="Production health check failed") | .number' | head -1)
           if [[ "$HEALTH" == "failure" && -z "$incident" ]]; then
-            gh issue create --title "$title" --body "The public converter or API failed its availability check. [Run details]($RUN_URL)."
+            gh issue create --title "$title" --body "The public converter or API failed its availability checks after bounded retries. [Run details]($RUN_URL)."
           elif [[ "$HEALTH" == "success" && -n "$incident" ]]; then
             gh issue close "$incident" --comment "The frontend and API recovered. [Passing check]($RUN_URL)."
           fi
