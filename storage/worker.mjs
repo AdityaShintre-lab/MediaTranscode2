@@ -21,11 +21,37 @@ function authorized(actual, expected) {
 }
 const hex = bytes => Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2, "0")).join("");
 const now = () => Math.floor(Date.now() / 1000);
+async function boundedBody(request, max) {
+  const length = request.headers.get("content-length");
+  requireThat(length === null || (/^\d+$/.test(length) && Number(length) <= max), 413, "Request is too large.");
+  if (!request.body) return new Uint8Array();
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > max) {
+        await reader.cancel();
+        throw new Rejected(413, "Request is too large.");
+      }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  const result = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { result.set(chunk, offset); offset += chunk.byteLength; }
+  return result;
+}
 async function bodyJson(request, max = 1024 * 1024) {
-  const bytes = await request.arrayBuffer();
-  requireThat(bytes.byteLength <= max, 413, "Request is too large.");
-  try { return JSON.parse(new TextDecoder().decode(bytes)); }
+  const bytes = await boundedBody(request, max);
+  let data;
+  try { data = JSON.parse(new TextDecoder().decode(bytes)); }
   catch { throw new Rejected(400, "Invalid JSON."); }
+  requireThat(data && typeof data === "object" && !Array.isArray(data), 400, "Invalid JSON object.");
+  return data;
 }
 async function currentEpoch(db) {
   return (await db.prepare("SELECT epoch FROM processor WHERE id=1").first())?.epoch;
@@ -170,7 +196,7 @@ async function dispatch(request, env) {
       requireThat(row.state === "uploading", 409, "Upload is already complete.");
       const length = request.headers.get("content-length");
       if (length !== null) requireThat(Number(length) === size, 400, "Unexpected part length.");
-      const bytes = await request.arrayBuffer();
+      const bytes = await boundedBody(request, size);
       requireThat(bytes.byteLength === size, 400, "Unexpected part length.");
       requireThat(hex(await crypto.subtle.digest("SHA-256", bytes)) === sha, 400, "Part checksum mismatch.");
       // Reserve the checksum before storing bytes. A competing request cannot create
@@ -180,7 +206,8 @@ async function dispatch(request, env) {
           SELECT ?,?,?,?,0 WHERE ${GUARD} AND EXISTS (SELECT 1 FROM files WHERE key=? AND version=? AND state='uploading')
           ON CONFLICT(key,idx) DO NOTHING`).bind(key, index, sha, size, epoch, key, row.version),
       ]);
-      const recorded = await db.prepare("SELECT sha,bytes,ready FROM parts WHERE key=? AND idx=?").bind(key,index).first();
+      const recorded = await db.prepare(`SELECT p.sha,p.bytes,p.ready FROM parts p JOIN files f ON p.key=f.key
+        WHERE p.key=? AND p.idx=? AND f.version=? AND f.state!='deleting' AND ${GUARD}`).bind(key,index,row.version,epoch).first();
       requireThat(recorded?.sha === sha && recorded?.bytes === size, 409, "The part was not accepted.");
       if (recorded.ready) return json({ok:true,sha});
       const object = objectKey(row, index, sha);
@@ -191,7 +218,14 @@ async function dispatch(request, env) {
             .bind(key, index, sha, epoch, key, row.version),
           db.prepare(`UPDATE files SET updated_at=? WHERE key=? AND version=? AND ${GUARD}`).bind(now(), key, row.version, epoch)
         ]);
-        requireThat(marked.meta.changes > 0, 409, "The upload was replaced or cancelled.");
+        if (!marked.meta.changes) {
+          // A concurrent identical retry can finish the part and complete this file
+          // while this request writes the same bytes. It is still an acknowledged part.
+          const saved = await db.prepare(`SELECT p.idx FROM parts p JOIN files f ON p.key=f.key
+            WHERE p.key=? AND p.idx=? AND p.sha=? AND p.bytes=? AND p.ready=1
+            AND f.version=? AND f.state!='deleting' AND ${GUARD}`).bind(key,index,sha,size,row.version,epoch).first();
+          requireThat(saved, 409, "The upload was replaced or cancelled.");
+        }
       } catch (error) {
         const current = await file(db,key);
         if (!current || current.version !== row.version || current.state === "deleting") await env.MEDIA.delete(object);

@@ -38,3 +38,10 @@ test('preserve cancellation and distinguish a lost connection', async t => {
   mock.mock.mockImplementation(async () => { throw new TypeError('Network failed'); });
   await assert.rejects(requestJson('', '/api/jobs'), /Could not reach/);
 });
+
+test('provider throttling is retryable with Retry-After, app limits are not', async t => {
+  const mock = t.mock.method(globalThis, 'fetch', async () => new Response('provider busy', {status: 429, headers: {'Retry-After': '7'}}));
+  await assert.rejects(requestJson('', '/api/jobs'), {status: 429, retryable: true, retryAfterMs: 7000});
+  mock.mock.mockImplementation(async () => Response.json({error: 'Queue full'}, {status: 429, headers: {'Retry-After': '7'}}));
+  await assert.rejects(requestJson('', '/api/jobs'), {status: 429, retryable: false, message: 'Queue full'});
+});

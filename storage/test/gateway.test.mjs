@@ -52,3 +52,16 @@ test("media byte ranges stream without redirects or cross-origin credentials", a
   const redirect=await proxyApi(new Request(site+"/api/jobs"),env,async()=>Response.redirect("https://example.com"));
   assert.equal(redirect.status,502);
 });
+
+test("provider throttles are retryable availability errors but application limits are preserved", async () => {
+  const request = new Request(site+"/api/jobs");
+  const provider = await proxyApi(request, env, async () =>
+    new Response("provider busy", {status:429,headers:{"Retry-After":"15"}}));
+  assert.equal(provider.status,503);
+  assert.equal(provider.headers.get("retry-after"),"15");
+  assert.match((await provider.json()).error,/starting up or busy/);
+  const limited = await proxyApi(request, env, async () =>
+    Response.json({error:"Queue full"}, {status:429}));
+  assert.equal(limited.status,429);
+  assert.deepEqual(await limited.json(),{error:"Queue full"});
+});

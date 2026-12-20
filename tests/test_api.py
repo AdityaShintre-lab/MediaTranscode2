@@ -113,7 +113,7 @@ class MediaTranscodeAPITests(unittest.TestCase):
             source,output=Path(folder)/"source.mp4",Path(folder)/"output.mp4"
             source.write_bytes(b"fixture")
             info={"width":960,"height":540,"duration":2,"has_audio":True,"copy_compatible_audio":True}
-            def run(command,*args):
+            def run(command,*args,**kwargs):
                 if command[command.index("-c:a")+1]=="copy":
                     return 1,["AAC mux rejected"]
                 output.write_bytes(b"output")
@@ -129,6 +129,7 @@ class MediaTranscodeAPITests(unittest.TestCase):
                 self.assertEqual(jobs[job_id]["status"],"Done")
                 commands=[c.args[0] for c in encoder.call_args_list]
                 self.assertEqual(len(commands),2)
+                self.assertEqual(encoder.call_args_list[0].kwargs["deadline"], encoder.call_args_list[1].kwargs["deadline"])
                 self.assertEqual(commands[0][commands[0].index("-c:a")+1],"copy")
                 self.assertEqual(commands[1][commands[1].index("-c:a")+1],"aac")
                 self.assertEqual(commands[0][commands[0].index("-crf")+1],commands[1][commands[1].index("-crf")+1])
@@ -158,7 +159,7 @@ class MediaTranscodeAPITests(unittest.TestCase):
                 sizes = iter((5_000_001, after_retry))
                 info = {"duration": 10, "width": 640, "height": 360, "has_audio": False}
 
-                def encode(*_args):
+                def encode(*_args,**kwargs):
                     with output.open("wb") as stream:
                         stream.truncate(next(sizes))
                     return 0, []
@@ -193,7 +194,7 @@ class MediaTranscodeAPITests(unittest.TestCase):
                 jobs[job_id] = {"id": job_id, "status": "Queued", "owner_hash": owner_key_hash(self.owner_key)}
                 source_refcounts[source.name] = 1
 
-            def encode(*_args):
+            def encode(*_args,**kwargs):
                 output.write_bytes(b"mock output")
                 return 0, []
 
@@ -251,6 +252,80 @@ class MediaTranscodeAPITests(unittest.TestCase):
             self.assertEqual(self.client.post("/api/upload-tickets", headers=other,
                              environ_overrides={"REMOTE_ADDR": "192.0.2.1"}).status_code, 201)
             self.assertFalse(upload_attempts)
+
+    def test_ticket_and_chunk_reservations_share_a_rate_clock(self):
+        headers = {"X-Owner-Key": self.owner_key}
+        route = "/api/chunked-uploads/" + "7" * 32 + "/mp4"
+        metadata = {"filename": "file.mp4", "size": 12, "fields": {"preset": "480p"}}
+        with patch("backend.app.TICKET_RATE_LIMIT", 2), patch("backend.app.durable_media") as storage:
+            storage.open_file.return_value = {"part_bytes": 4, "parts": [], "ready": False}
+            self.assertEqual(self.client.post("/api/upload-tickets", headers=headers).status_code, 201)
+            self.assertEqual(self.client.post(route, headers=headers, json=metadata).status_code, 200)
+            self.assertEqual(self.client.post("/api/upload-tickets", headers=headers).status_code, 429)
+
+    def test_duplicate_ticket_cannot_cancel_inflight_upload(self):
+        headers = {"X-Owner-Key": self.owner_key}
+        ticket = self.client.post("/api/upload-tickets", headers=headers).json["ticket"]
+        url = f"/api/upload-tickets/{ticket}"
+
+        def replay_while_probing(path):
+            with app.test_client() as client:
+                self.assertEqual(client.post(url, headers=headers).status_code, 409)
+            return {"width": 640, "height": 360, "resolution": "640 x 360", "duration": 1}
+
+        with patch("backend.app.video_info", side_effect=replay_while_probing), patch("backend.app.JOB_EXECUTOR.submit") as submit:
+            response = self.client.post(url, headers=headers, data={
+                "owner_key": self.owner_key, "preset": "720p",
+                "video": (io.BytesIO(b"fixture"), "clip.mp4"),
+            })
+        self.assertEqual(response.status_code, 201)
+        job_id = response.json["id"]
+        try:
+            self.assertEqual(self.client.post(url, headers=headers).status_code, 409)
+            self.client.delete(url, headers=headers)
+        finally:
+            for call in submit.call_args_list:
+                worker, *args = call.args
+                worker(*args)
+            self.client.delete(f"/api/jobs/{job_id}", headers=headers)
+
+    def test_expired_encode_deadline_never_launches_another_process(self):
+        job_id = "expired-encode"
+        with lock:
+            jobs[job_id] = {"id": job_id, "status": "Processing"}
+        try:
+            with patch("backend.app.subprocess.Popen") as launch:
+                code, notes = run_ffmpeg(["ffmpeg"], job_id, 1, deadline=time.monotonic() - 1)
+            self.assertNotEqual(code, 0)
+            self.assertIn("FFmpeg exceeded its processing time limit.", notes)
+            launch.assert_not_called()
+        finally:
+            with lock:
+                jobs.pop(job_id, None)
+
+    def test_restore_os_error_does_not_strand_processing_job(self):
+        job_id = "restore-err"
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.mp4"
+            output = Path(directory) / "output.mp4"
+            with lock:
+                jobs[job_id] = {"id": job_id, "status": "Queued"}
+                created[job_id] = time.time()
+                source_refcounts[source.name] = 1
+            try:
+                with patch("backend.app.durable_media") as storage, patch("backend.app.state_store", None):
+                    storage.restore.side_effect = OSError("simulated disk failure")
+                    storage.file_info.return_value = {"ready": True, "size": 12}
+                    run_job(job_id, source, output, "720p")
+                    self.assertEqual(jobs[job_id]["status"], "Failed")
+                    self.assertIn(job_id, retry_sources)
+                    self.assertEqual(source_refcounts[source.name], 1)
+            finally:
+                with lock:
+                    jobs.pop(job_id, None)
+                    created.pop(job_id, None)
+                    retry_sources.pop(job_id, None)
+                    source_refcounts.pop(source.name, None)
 
     def test_cancel_upload_during_probe_prevents_all_sibling_jobs(self):
         headers = {"X-Owner-Key": self.owner_key}
@@ -388,6 +463,18 @@ class MediaTranscodeAPITests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["status"], "ok")
 
+    def test_health_unavailable_when_required_executable_missing(self):
+        with patch("backend.app.shutil.which", side_effect=lambda name: None if name == "ffprobe" else "/usr/bin/ffmpeg"):
+            response = self.client.get("/api/health")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json["status"], "error")
+        self.assertFalse(response.json["ffprobe"])
+
+    def test_probe_ignores_attached_cover_art(self):
+        fake = type("Result", (), {"stdout": '{"streams":[{"codec_type":"video","width":300,"height":300,"disposition":{"attached_pic":1}},{"codec_type":"video","width":640,"height":360}],"format":{"duration":"2"}}'})()
+        with patch("backend.app.subprocess.run", return_value=fake):
+            self.assertEqual(video_info("sample.mp4")["width"], 640)
+
     @unittest.skipUnless(SERVE_FRONTEND, "Frontend is disabled")
     def test_public_frontend_files_are_served(self):
         for path in (
@@ -514,6 +601,16 @@ class MediaTranscodeAPITests(unittest.TestCase):
             self.assertEqual(problem, "duration mismatch")
         finally:
             os.remove(output)
+
+    def test_output_validation_rejects_short_truncation_and_lost_audio(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output.mp4"
+            output.write_bytes(b"fixture")
+            source_info = {"duration": 1, "has_audio": True}
+            with patch("backend.app.video_info", return_value={"duration": 0.1, "width": 640, "height": 360, "has_audio": True}):
+                self.assertEqual(validate_output(output, source_info), "duration mismatch")
+            with patch("backend.app.video_info", return_value={"duration": 1, "width": 640, "height": 360, "has_audio": False}):
+                self.assertEqual(validate_output(output, source_info), "missing audio")
 
     def test_output_validation_accepts_valid_even_dimensions(self):
         from pathlib import Path

@@ -13,8 +13,10 @@ const ROUTES = [
   [/^\/api\/chunked-uploads\/[a-f0-9]{32}\/(?:mp4|mov|mkv)\/[0-9]{1,3}$/, ["PUT"]],
 ];
 const REQUEST_HEADERS = ["content-type", "x-owner-key", "x-part-sha256", "range", "if-range", "if-none-match", "if-modified-since"];
-const RESPONSE_HEADERS = ["content-type", "content-length", "content-range", "content-disposition", "accept-ranges", "etag", "last-modified"];
-const error = (status, message) => Response.json({error: message}, {status, headers: {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}});
+const RESPONSE_HEADERS = ["content-type", "content-length", "content-range", "content-disposition", "accept-ranges", "etag", "last-modified", "retry-after"];
+const error = (status, message, retryAfter) => Response.json({error: message}, {status, headers: {
+  "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", ...(retryAfter ? {"Retry-After": retryAfter} : {}),
+}});
 
 async function boundedBody(request, max) {
   const length = request.headers.get("content-length");
@@ -66,8 +68,10 @@ export async function proxyApi(request, env, fetcher = fetch) {
     return error(503, "The conversion server is unavailable. Please try again.");
   }
   if (upstream.status >= 300 && upstream.status < 400 && upstream.status !== 304) return error(502, "Unexpected response from conversion server.");
-  if ([502, 503, 504].includes(upstream.status) && !(upstream.headers.get("content-type") || "").includes("application/json"))
-    return error(upstream.status, "The conversion server is starting up or busy. Please try again.");
+  if ([429, 502, 503, 504].includes(upstream.status) && !(upstream.headers.get("content-type") || "").includes("application/json"))
+    // Translate provider throttling to availability failure, but preserve real API JSON 429 responses.
+    return error(upstream.status === 429 ? 503 : upstream.status,
+      "The conversion server is starting up or busy. Please try again.", upstream.headers.get("retry-after"));
   const responseHeaders = new Headers({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"});
   for (const name of RESPONSE_HEADERS) {
     const value = upstream.headers.get(name);

@@ -21,6 +21,20 @@ export function startResumableUpload(base, form, ownerKey, progress, storage = l
         await requestJson(base, path, { method: "DELETE", headers });
         remove();
     };
+    function wait(delay) {
+        return new Promise((resolve, reject) => {
+            controller.signal.throwIfAborted();
+            const abort = () => {
+                clearTimeout(timer);
+                reject(controller.signal.reason);
+            };
+            const timer = setTimeout(() => {
+                controller.signal.removeEventListener("abort", abort);
+                resolve();
+            }, delay);
+            controller.signal.addEventListener("abort", abort, { once: true });
+        });
+    }
     async function call(route, options, timeout) {
         for (let attempt = 0;; attempt++) {
             controller.signal.throwIfAborted();
@@ -30,6 +44,11 @@ export function startResumableUpload(base, form, ownerKey, progress, storage = l
             catch (error) {
                 if (controller.signal.aborted || !(error instanceof ApiRequestError) || !error.retryable || attempt >= 1)
                     throw error;
+                const delay = Math.max(1000, error.retryAfterMs ?? 0);
+                // Do not retry sooner than requested by the provider or hang the upload indefinitely.
+                if (delay > 30_000)
+                    throw error;
+                await wait(delay);
             }
         }
     }
@@ -160,7 +179,7 @@ export function startResumableUpload(base, form, ownerKey, progress, storage = l
                     remove();
                 if (!(error instanceof ApiRequestError) || error.status !== 409 || !error.message.includes("already admitting") || attempt++ >= 3)
                     throw error;
-                await new Promise(resolve => setTimeout(resolve, 1000 * attempt));
+                await wait(1000 * attempt);
                 controller.signal.throwIfAborted();
             }
         }

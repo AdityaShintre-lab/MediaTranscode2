@@ -31,7 +31,9 @@ function usableStorage(name) {
 const session = usableStorage("sessionStorage");
 const resumeStorage = window.MEDIATRANSCODE_RESUMABLE === true ? usableStorage("localStorage") || session || memoryAdapter : session || memoryAdapter;
 function getOwnerKey() {
-  let key = resumeStorage.getItem(OWNER_KEY_STORAGE) || session?.getItem(OWNER_KEY_STORAGE);
+  let key;
+  try { key = resumeStorage.getItem(OWNER_KEY_STORAGE); } catch {}
+  if (!key) { try { key = session?.getItem(OWNER_KEY_STORAGE); } catch {} }
   if (!key || !/^[a-f0-9]{64}$/.test(key)) {
     const bytes = new Uint8Array(32);
     crypto.getRandomValues(bytes);
@@ -86,7 +88,13 @@ async function uploadJson(form, onProgress) {
     xhr.addEventListener("load", () => {
       let data;
       try { data = JSON.parse(xhr.responseText); }
-      catch { reject(new Error("The server returned an unreadable response. Please try again.")); return; }
+      catch {
+        const message = [429, 502, 503, 504].includes(xhr.status)
+          ? "The conversion server is starting up or busy. Wait a minute and try again."
+          : "The server returned an unreadable response. Please try again.";
+        reject(new Error(message));
+        return;
+      }
       if (xhr.status < 200 || xhr.status >= 300) {
         reject(new Error(data.error || `Upload failed (HTTP ${xhr.status}).`));
         return;
@@ -153,7 +161,11 @@ function toast(message) {
   toastTimer = setTimeout(() => $("toast").classList.remove("show"), 2600);
 }
 
+let healthInFlight = false;
+let healthTimer;
 async function checkHealth(attempt = 0) {
+  if (healthInFlight) return;
+  clearTimeout(healthTimer);
   const dot = $("health-dot"), text = $("health-text");
   if (!dot || !text) return;
   if (browserOnly) {
@@ -162,6 +174,7 @@ async function checkHealth(attempt = 0) {
     text.textContent = ready ? "On-device preview" : "Browser conversion unavailable";
     return;
   }
+  healthInFlight = true;
   try {
     const data = await apiJson("/api/health");
     if (data.ffmpeg && data.ffprobe) {
@@ -171,10 +184,15 @@ async function checkHealth(attempt = 0) {
       dot.className = "online-dot warn";
       text.textContent = "FFmpeg unavailable";
     }
-  } catch {
+  } catch (error) {
     dot.className = "online-dot off";
     text.textContent = "Server offline or waking";
-    if (attempt < 3 && !document.hidden) setTimeout(() => checkHealth(attempt + 1), 3000 * (attempt + 1));
+    const delay = Math.max(15000 * 2 ** attempt, error.retryAfterMs ?? 0);
+    if (attempt < 3 && !document.hidden && delay <= 120000) {
+      healthTimer = setTimeout(() => { if (!document.hidden) checkHealth(attempt + 1); }, delay);
+    }
+  } finally {
+    healthInFlight = false;
   }
 }
 checkHealth();
@@ -674,6 +692,7 @@ $("cancel-upload").addEventListener("click", () => activeUpload?.abort());
 
 let polling = false;
 let initialPollFailures = 0;
+let consecutivePollFailures = 0;
 const hasActiveJobs = () => [...jobs.values()].some(job => job.status === "Queued" || job.status === "Processing");
 async function pollJobs() {
   if (browserOnly || polling) return;
@@ -682,6 +701,7 @@ async function pollJobs() {
     const started = Date.now();
     const latest = await apiJson("/api/jobs", {headers: {"X-Owner-Key": ownerKey}});
     initialPollFailures = 0;
+    consecutivePollFailures = 0;
     // A restarted server forgets its queue; don't leave those jobs spinning forever.
     // (Only judge jobs that existed before this poll began; a poll that started earlier can't list them.)
     const known = new Set(latest.map(job => job.id));
@@ -711,7 +731,9 @@ async function pollJobs() {
     console.error(error);
     // Server asleep or briefly unreachable: keep trying while something is still converting.
     if (hasActiveJobs() || (!document.hidden && initialPollFailures++ < 3)) {
-      setTimeout(() => { polling = false; pollJobs(); }, hasActiveJobs() ? 4000 : 4000 * initialPollFailures);
+      consecutivePollFailures++;
+      const delay = Math.max(Math.min(60000, 4000 * 2 ** Math.min(4, consecutivePollFailures - 1)), error.retryAfterMs ?? 0);
+      setTimeout(() => { polling = false; pollJobs(); }, Math.min(delay, 2147483647));
       return;
     }
   }

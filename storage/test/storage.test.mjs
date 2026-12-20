@@ -114,3 +114,36 @@ test("late concurrent deletion cannot erase a replacement file's part records", 
   const got=await call("/part?key="+key+"&index=0","GET");
   assert.equal(await got.text(),"new");
 });
+
+test("an identical late part write remains successful after another request completes the upload", async t => {
+  const mf = await startStorage();
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database("DB");
+  const media = await mf.getR2Bucket("MEDIA");
+  const {default:worker} = await import("../worker.mjs");
+  const base = {DB:db,MEDIA:media,STORAGE_SECRET:secret};
+  const headers = {"X-Storage-Secret":secret,"X-Processor-Epoch":epoch1};
+  async function call(path,method,body,env=base,status=200) {
+    const result = await worker.fetch(new Request("http://storage.test/internal"+path,{method,headers,body}),env);
+    assert.equal(result.status,status,await result.clone().text());
+    return result;
+  }
+  await call("/claim","POST",JSON.stringify({epoch:epoch1}));
+  await call("/files","POST","null",base,400);
+  await call("/files","POST",JSON.stringify({key,size:3}));
+  await call("/files","POST",JSON.stringify({key,size:3,metadata:"x".repeat(21000)}),base,413);
+  let resume, paused;
+  const pause = new Promise(resolve => {resume=resolve;});
+  const ready = new Promise(resolve => {paused=resolve;});
+  const delayed = {...base,MEDIA:{async put(...args) {paused(); await pause; return media.put(...args);},delete:(...args)=>media.delete(...args)}};
+  const data=Buffer.from("new"), route="/part?key="+key+"&index=0&sha="+digest(data);
+  await call(route,"PUT",Buffer.from("oversized"),base,413);
+  const first=call(route,"PUT",data,delayed);
+  try {
+    await ready;
+    await call(route,"PUT",data);
+    await call("/complete?key="+key,"POST");
+  } finally { resume(); }
+  await first;
+  assert.equal(await (await call("/part?key="+key+"&index=0","GET")).text(),"new");
+});
