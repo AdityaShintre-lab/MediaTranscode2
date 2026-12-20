@@ -534,6 +534,19 @@ $("upload-form").addEventListener("submit", async event => {
   const compression = compressionSelect.value;
   const encoder = $("video-encoder").value;
   const enhance = $("enhance-sharpness").checked && operation === "convert";
+  const trimStart = $("trim-start").value.trim();
+  const trimEnd = $("trim-end").value.trim();
+  const trimmed = trimStart !== "" || trimEnd !== "";
+  if (trimmed && (operation !== "convert" || (trimStart && (!Number.isFinite(Number(trimStart)) || Number(trimStart) < 0)) ||
+      (trimEnd && (!Number.isFinite(Number(trimEnd)) || Number(trimEnd) <= 0)) ||
+      (trimStart && trimEnd && Number(trimStart) >= Number(trimEnd)))) {
+    $("form-message").textContent = "Enter a valid start and end time for the video excerpt.";
+    return;
+  }
+  if (trimmed && encoder === "av1") {
+    $("form-message").textContent = "Trimmed exports use the server. Choose Automatic H.264 or Server only.";
+    return;
+  }
   const qualities = selectedQuality();
   if (operation === "convert" && qualities.length === 0) {
     $("form-message").textContent = "Select at least one output quality.";
@@ -578,11 +591,13 @@ $("upload-form").addEventListener("submit", async event => {
   form.append("compression", $("compression").value);
   form.append("target_size_mb", $("target-size-mb").value);
   form.append("enhance", $("enhance-sharpness").checked ? "true" : "false");
+  if (trimStart) form.append("trim_start", trimStart);
+  if (trimEnd) form.append("trim_end", trimEnd);
   try {
     let remaining = MAX_BROWSER_BYTES - [...browserOutputs.values()].reduce((sum, blob) => sum + blob.size, 0);
     const requested = operation === "compress" ? [qualities[0] || "720p"] : qualities;
     const pending = [];
-    if (encoder !== "server" && browserEligible) {
+    if (encoder !== "server" && browserEligible && !trimmed) {
       const codec = encoder === "av1" ? "av1" : "avc";
       const mbUnit = sizeTarget ? 1000000 : 1048576;
       $("upload-button").textContent = "Converting on device...";

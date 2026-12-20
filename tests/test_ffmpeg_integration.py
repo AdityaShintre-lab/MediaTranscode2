@@ -52,6 +52,8 @@ class FFmpegIntegrationTests(unittest.TestCase):
             "operation": extra.get("operation", "convert"),
             "compression": extra.get("compression", "balanced"),
             "target_size_mb": extra.get("target_size_mb", "0"),
+            "trim_start": extra.get("trim_start", ""),
+            "trim_end": extra.get("trim_end", ""),
             "video": (io.BytesIO(extra.get("video_bytes", self.video_bytes)), extra.get("filename", "fixture.mp4")),
         }
         response = self.client.post("/api/upload", data=data, content_type="multipart/form-data")
@@ -79,6 +81,13 @@ class FFmpegIntegrationTests(unittest.TestCase):
                 if extra.get("verify_streams"):
                     self.assertEqual(latest[job_id]["encoder"], "copy")
                     self.assertEqual(self.stream_hashes(output), extra["verify_streams"])
+                if extra.get("verify_duration"):
+                    probe = json.loads(subprocess.check_output([
+                        "ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", output
+                    ], timeout=30))
+                    self.assertAlmostEqual(float(probe["format"]["duration"]), extra["verify_duration"], delta=0.35)
+                    self.assertTrue(any(stream["codec_type"] == "audio" for stream in probe["streams"]))
+                    self.assertNotEqual(latest[job_id]["encoder"], "copy")
                 if extra.get("verify_audio"):
                     self.assertEqual(self.audio_hash(output), extra["verify_audio"])
                 if extra.get("verify_cap_bytes"):
@@ -95,6 +104,20 @@ class FFmpegIntegrationTests(unittest.TestCase):
         finally:
             for job_id in ids:
                 self.client.delete(f"/api/jobs/{job_id}", headers={"X-Owner-Key": self.owner})
+
+    def test_trimmed_export_preserves_audio_and_selected_duration(self):
+        with patch("backend.app.checkpoint_shape", side_effect=AssertionError("trim must bypass checkpoints")):
+            self.run_upload({"preset": "720p", "trim_start": "0.5", "trim_end": "1.5", "verify_duration": 1.0})
+
+    def test_invalid_trim_ranges_are_rejected(self):
+        for start, end in (("1.5", "0.5"), ("-1", "1"), ("0", "3"), ("NaN", "1")):
+            with self.subTest(start=start, end=end):
+                response = self.client.post("/api/upload", data={
+                    "owner_key": self.owner, "preset": "480p", "operation": "convert",
+                    "trim_start": start, "trim_end": end,
+                    "video": (io.BytesIO(self.video_bytes), "fixture.mp4"),
+                }, content_type="multipart/form-data")
+                self.assertEqual(response.status_code, 400, response.json)
 
     def test_multiple_quality_outputs_from_one_upload(self):
         self.run_upload({

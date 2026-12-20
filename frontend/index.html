@@ -164,6 +164,8 @@
               <label for="operation">What do you want to do?</label>
               <select id="operation"><option value="convert" selected>Convert video · Change resolution</option><option value="compress">Compress video · Reduce file size</option></select>
               <div id="conversion-controls">
+                <div class="form-field"><label for="trim-start">Start time (seconds, optional)</label><input id="trim-start" type="number" min="0" step="0.001" placeholder="0"></div>
+                <div class="form-field"><label for="trim-end">End time (seconds, optional)</label><input id="trim-end" type="number" min="0" step="0.001" placeholder="Full video"></div>
                 <label style="display:block;margin-top:16px">Output qualities (select multiple)</label><div class="quality-options"><label><input type="checkbox" name="quality" value="1080p"> 1080p · Full HD</label><label><input type="checkbox" name="quality" value="720p" checked> 720p · HD</label><label><input type="checkbox" name="quality" value="480p"> 480p · Standard</label></div>
                 <p class="muted">These are maximum resolutions. Turn on enhancement to upscale a smaller video.</p>
                 <label class="enhance-option" for="enhance-sharpness"><input type="checkbox" id="enhance-sharpness"><span><strong>Enhance sharpness when upscaling</strong><small>For upscaling: Lanczos resizing, temporal noise reduction, controlled edge sharpening, and subtle contrast, brightness and colour recovery. Takes longer to process.</small></span></label>
