@@ -80,3 +80,23 @@ test('processing path explains server-only choices before submission', async ({ 
   await page.locator('#enhance-sharpness').check();
   await expect(page.locator('#form-message')).toContainText('will upload to the server');
 });
+
+test('failed browser conversion asks before uploading and cancellation sends no file', async ({ page }, testInfo) => {
+  const uploads = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && request.url().includes('/api/')) uploads.push(request.url());
+  });
+  await page.addInitScript(() => {
+    window.Worker = class { constructor() { throw new Error('Unsupported codec'); } };
+  });
+  await page.goto('/');
+  await page.locator('[data-page="upload"]').click();
+  await page.locator('#video-file').setInputFiles(await sample(testInfo));
+  page.once('dialog', async dialog => {
+    expect(dialog.message()).toContain('Unsupported codec');
+    await dialog.dismiss();
+  });
+  await page.locator('#upload-button').click();
+  await expect(page.locator('#form-message')).toContainText('Server upload cancelled');
+  expect(uploads).toEqual([]);
+});

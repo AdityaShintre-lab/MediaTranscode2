@@ -506,7 +506,6 @@ function updateOperationControls() {
   $("compression-controls").hidden = !isCompress;
   $("target-size-field").hidden = compressionSelect.value !== "target";
   $("upload-button").textContent = isCompress ? "Start compression" : "Start conversion";
-  updateProcessingPath();
 }
 function updateProcessingPath() {
   const file = fileInput.files[0];
@@ -522,12 +521,13 @@ function updateProcessingPath() {
     : "This export will try this device first. File and browser checks may require a server upload.";
   $("form-message").textContent = message;
 }
-operationSelect.addEventListener("change", updateOperationControls);
-compressionSelect.addEventListener("change", updateOperationControls);
+operationSelect.addEventListener("change", () => { updateOperationControls(); updateProcessingPath(); });
+compressionSelect.addEventListener("change", () => { updateOperationControls(); updateProcessingPath(); });
 $("video-encoder").addEventListener("change", updateProcessingPath);
 $("enhance-sharpness").addEventListener("change", updateProcessingPath);
 document.querySelectorAll('input[name="quality"]').forEach(input => input.addEventListener("change", updateProcessingPath));
 updateOperationControls();
+updateProcessingPath();
 
 function encodeInBrowser(file, options, onProgress) {
   const worker = new Worker(new URL("./js/browser-video-worker.js", import.meta.url), {type: "module"});
@@ -540,6 +540,7 @@ function resetUploadForm() {
   $("upload-form").reset();
   updateOperationControls();
   $("file-picked").textContent = "";
+  updateProcessingPath();
 }
 
 $("upload-form").addEventListener("submit", async event => {
