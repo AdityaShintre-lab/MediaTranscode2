@@ -68,3 +68,15 @@ test('mobile navigation and the cinematic intro remain usable', async ({ page })
   await expect(page.locator('#library-page')).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+test('processing path explains server-only choices before submission', async ({ page }, testInfo) => {
+  await page.goto('/');
+  await page.locator('[data-page="upload"]').click();
+  await page.locator('#video-file').setInputFiles(await sample(testInfo));
+  await expect(page.locator('#form-message')).toContainText('try this device first');
+  await page.locator('#video-encoder').selectOption('server');
+  await expect(page.locator('#form-message')).toContainText('will upload to the server');
+  await page.locator('#video-encoder').selectOption('auto');
+  await page.locator('#enhance-sharpness').check();
+  await expect(page.locator('#form-message')).toContainText('will upload to the server');
+});
