@@ -32,6 +32,29 @@ ffmpeg -f lavfi -i 'testsrc2=size=1920x1080:rate=24' -t 2 -c:v libx264 -pix_fmt 
 2. Open **Upload Clip**, choose `sample-input.mp4`, leave **720p** selected, and click **Start conversion**.
 3. When the job is **Done**, click **Download MP4** in **Video Library**. The result is a two-second, 1280 × 720 MP4.
 
+## macOS quickstart
+
+Install Git, Python 3, and FFmpeg. With Homebrew, run `brew install python ffmpeg`; if you already have them, check the commands below instead. FFmpeg must include `ffprobe`.
+
+```sh
+python3 --version
+ffmpeg -version
+ffprobe -version
+git clone https://github.com/AdityaShintre-lab/MediaTranscode2.git
+cd MediaTranscode2
+python3 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
+./.venv/bin/python backend/app.py
+```
+
+Keep the server running. In a second Terminal window, change to the repo directory and generate a short sample clip:
+
+```sh
+ffmpeg -f lavfi -i 'testsrc2=size=1920x1080:rate=24' -t 2 -c:v libx264 -pix_fmt yuv420p sample-input.mp4
+```
+
+Open [the local app](http://127.0.0.1:8000), choose **Upload Clip**, select `sample-input.mp4`, leave **720p** selected, and start the conversion. When the job is **Done**, download the MP4 from **Video Library**. The expected output is about two seconds at 1280 × 720.
+
 ## Features
 
 - MP4, MOV and MKV upload (maximum 750 MB)
