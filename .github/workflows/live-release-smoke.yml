@@ -35,4 +35,5 @@ jobs:
       - name: Run live smoke
         env:
           SOURCE_REVISION: ${{ github.sha }}
+          SMOKE_PREVIEW_GATEWAY: ${{ secrets.SMOKE_PREVIEW_GATEWAY }}
         run: python3 tools/live_release_smoke.py

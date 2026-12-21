@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import secrets
 import subprocess
 import tempfile
@@ -18,7 +19,10 @@ TIMEOUT = 20
 
 
 def request(method, path, *, owner=None, body=None, content_type=None, origin=True):
-    headers = {"Origin": FRONTEND} if origin else {}
+    headers = {"Origin": FRONTEND if origin is True else origin} if origin else {}
+    gateway = os.environ.get("SMOKE_PREVIEW_GATEWAY", "")
+    if gateway:
+        headers["X-Preview-Gateway"] = gateway
     if owner:
         headers["X-Owner-Key"] = owner
     if content_type:
@@ -57,13 +61,18 @@ def main():
     owner = secrets.token_urlsafe(48)
     second_owner = secrets.token_urlsafe(48)
     job_id = None
+    ticket = None
+    upload_attempted = False
+    upload_name = "smoke-" + secrets.token_hex(8) + ".mp4"
     require(FRONTEND.startswith("https://") and API.startswith("https://"), "HTTPS deployment URLs required")
-    print(f"Checking frontend {FRONTEND} and API {API}; workflow revision {os.environ.get('SOURCE_REVISION', 'unknown')}")
+    print(f"Checking frontend {FRONTEND} and API {API}; workflow source revision {os.environ.get('SOURCE_REVISION', 'unknown')} (deployment revision must be checked in hosting)")
     try:
         wait_for_live()
         status, headers, _ = request("OPTIONS", "/api/jobs", origin=True)
         require(status in (200, 204) and headers.get("Access-Control-Allow-Origin") == FRONTEND,
                 "CORS preflight failed")
+        status, headers, _ = request("OPTIONS", "/api/jobs", origin="https://untrusted.invalid")
+        require(status == 403 and not headers.get("Access-Control-Allow-Origin"), "CORS rejected-origin check failed")
         status, headers, data = request("POST", "/api/upload-tickets", owner=owner)
         require(status == 201 and headers.get("Access-Control-Allow-Origin") == FRONTEND, "Upload ticket failed")
         ticket = json.loads(data)["ticket"]
@@ -81,11 +90,13 @@ def main():
                 for key, value in fields.items()
             )
             body += ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"video\"; "
-                     "filename=\"smoke.mp4\"\r\nContent-Type: video/mp4\r\n\r\n").encode()
+                     "filename=\"" + upload_name + "\"\r\nContent-Type: video/mp4\r\n\r\n").encode()
             body += source.read_bytes() + ("\r\n--" + boundary + "--\r\n").encode()
-            status, _, data = request("POST", "/api/upload-tickets/" + ticket, owner=owner, body=body,
+            upload_attempted = True
+            status, headers, data = request("POST", "/api/upload-tickets/" + ticket, owner=owner, body=body,
                                       content_type="multipart/form-data; boundary=" + boundary)
-            require(status == 201, "Upload failed")
+            ticket = None  # The ticket endpoint consumes it even when upload fails.
+            require(status == 201 and headers.get("Access-Control-Allow-Origin") == FRONTEND, "Upload or response CORS failed")
             job_id = json.loads(data)["id"]
             for _ in range(36):
                 status, _, data = request("GET", "/api/jobs", owner=owner)
@@ -112,12 +123,33 @@ def main():
             require(json.loads(probe.stdout)["streams"][0]["codec_name"] == "h264", "Output is not H.264 MP4")
         print("Live upload, conversion, isolation, signed download and ffprobe passed")
     finally:
+        cleanup_error = None
+        if upload_attempted and not job_id:
+            try:
+                status, _, data = request("GET", "/api/jobs", owner=owner)
+                if status == 200:
+                    for item in json.loads(data):
+                        if item.get("filename") == upload_name:
+                            job_id = item["id"]
+                            break
+            except (OSError, ValueError, KeyError):
+                pass
+        if ticket:
+            try:
+                status, _, _ = request("DELETE", f"/api/upload-tickets/{ticket}", owner=owner)
+                require(status == 200, "Unused ticket cleanup failed")
+            except Exception as error:
+                cleanup_error = error
         if job_id:
             try:
                 status, _, _ = request("DELETE", f"/api/jobs/{job_id}", owner=owner)
                 require(status == 200, "Test job cleanup failed")
             except Exception as error:
-                raise RuntimeError("Test job cleanup failed") from error
+                cleanup_error = error
+        if cleanup_error:
+            if sys.exc_info()[0] is None:
+                raise RuntimeError("Test resource cleanup failed") from cleanup_error
+            print("Test resource cleanup also failed:", type(cleanup_error).__name__)
 
 
 if __name__ == "__main__":
