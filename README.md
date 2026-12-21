@@ -50,7 +50,13 @@ If the server says port 8000 is already in use, find the process listening there
 Get-NetTCPConnection -LocalPort 8000 -State Listen | Select-Object LocalAddress, LocalPort, OwningProcess
 ```
 
-Use the reported `OwningProcess` ID with `Get-Process -Id <ID>` to identify it. Stop that process only if it is an old local server you started; otherwise choose a free port for your local server. To check whether the app is already running, open `http://127.0.0.1:8000` or run:
+Use the reported `OwningProcess` ID to identify the listener (replace `1234` with that number):
+
+```powershell
+Get-Process -Id 1234
+```
+
+If it is an old local server you started, stop that server and restart the app. If another application owns the port, free port 8000 before starting this app; the local development server uses port 8000. To check whether the app is already running, open `http://127.0.0.1:8000` or run:
 
 ```powershell
 Invoke-WebRequest http://127.0.0.1:8000/api/health
