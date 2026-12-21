@@ -515,7 +515,7 @@ function browserPath(file, encoder, operation, compression, qualities, enhanceme
   const sizeOk = file && file.size <= browserInputLimit(encoder, navigator.deviceMemory, navigator.hardwareConcurrency);
   const codecReady = window.isSecureContext && typeof Worker === "function" &&
     typeof VideoEncoder === "function" && typeof VideoDecoder === "function";
-  return { shapeOk, sizeOk, codecReady, eligible: Boolean(file && hasAllowedExtension(file.name) && sizeOk && shapeOk && codecReady) };
+  return { shapeOk, sizeOk, codecReady, presetCompression, eligible: Boolean(file && hasAllowedExtension(file.name) && sizeOk && shapeOk && codecReady) };
 }
 function updateProcessingPath() {
   const file = fileInput.files[0];
@@ -630,7 +630,7 @@ $("upload-form").addEventListener("submit", async event => {
         $("form-message").textContent = `Preparing${label} browser conversion...`;
         try {
           const {buffer, width, height} = await encodeInBrowser(file, {
-            preset, codec, compression: presetCompression ? compression : null,
+            preset, codec, compression: path.presetCompression ? compression : null,
             cap: sizeTarget ? Math.floor(targetMb * 1000000) : null,
             maxBytes: remaining,
           }, percent => {
