@@ -55,6 +55,36 @@ ffmpeg -f lavfi -i 'testsrc2=size=1920x1080:rate=24' -t 2 -c:v libx264 -pix_fmt 
 
 Open [the local app](http://127.0.0.1:8000), choose **Upload Clip**, select `sample-input.mp4`, leave **720p** selected, and start the conversion. When the job is **Done**, download the MP4 from **Video Library**. The expected output is about two seconds at 1280 × 720.
 
+### Windows startup troubleshooting
+
+In PowerShell, check that both FFmpeg tools are on `PATH`:
+
+```powershell
+Get-Command ffmpeg, ffprobe
+ffmpeg -version
+ffprobe -version
+```
+
+If either command is missing, install FFmpeg (including `ffprobe`), add its `bin` directory to your Windows `PATH`, and open a new PowerShell window before checking again.
+
+If the server says port 8000 is already in use, find the process listening there:
+
+```powershell
+Get-NetTCPConnection -LocalPort 8000 -State Listen | Select-Object LocalAddress, LocalPort, OwningProcess
+```
+
+Use the reported `OwningProcess` ID to identify the listener (replace `1234` with that number):
+
+```powershell
+Get-Process -Id 1234
+```
+
+If it is an old local server you started, stop that server and restart the app. If another application owns the port, free port 8000 before starting this app; the local development server uses port 8000. To check whether the app is already running, open `http://127.0.0.1:8000` or run:
+
+```powershell
+Invoke-WebRequest http://127.0.0.1:8000/api/health
+```
+
 ## Features
 
 - MP4, MOV and MKV upload (maximum 750 MB)

@@ -9,6 +9,12 @@ Do not deploy this branch to production until the user explicitly approves.
 - [ ] JavaScript module syntax check passes
 
 ## Manual browser tests
+- [ ] Keyboard-only workspace smoke test (do not use a mouse):
+  1. Skip the intro, then use Tab and Shift+Tab to reach Library and Upload; confirm a visible focus indicator on each control.
+  2. Activate each view with Enter or Space and confirm the expected view opens.
+  3. In Upload, Tab to the file picker and conversion controls; confirm their focus is visible and that Enter or Space activates buttons and selectable controls.
+  4. Shift+Tab back through the same controls; confirm focus remains visible and the order is usable in reverse.
+  5. Record any failure with the browser, operating system, focused control, and reproduction steps in a separate issue linked from this checklist review.
 - [ ] Main production site remains unchanged
 - [ ] Intro can be skipped and workspace is reachable
 - [ ] Desktop and mobile layout
