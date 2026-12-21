@@ -67,3 +67,12 @@ test('mobile navigation and the cinematic intro remain usable', async ({ page })
   await expect(page.locator('#library-page')).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+test('visible Skip intro control opens the workspace', async ({ page }) => {
+  await page.goto('/?intro=1');
+  const skip = page.locator('#skip-intro');
+  await expect(skip).toBeVisible();
+  await skip.dispatchEvent('click');
+  await expect(page.locator('#library-page')).toBeVisible();
+  await expect(page.locator('#app')).not.toHaveClass(/is-entering/);
+});
