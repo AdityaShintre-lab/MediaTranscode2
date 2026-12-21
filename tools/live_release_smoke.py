@@ -1,0 +1,124 @@
+"""Manual live deployment smoke test. Secrets are never printed."""
+
+import json
+import os
+import secrets
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+
+FRONTEND = os.environ["SMOKE_FRONTEND_URL"].rstrip("/")
+API = os.environ["SMOKE_API_URL"].rstrip("/")
+TIMEOUT = 20
+
+
+def request(method, path, *, owner=None, body=None, content_type=None, origin=True):
+    headers = {"Origin": FRONTEND} if origin else {}
+    if owner:
+        headers["X-Owner-Key"] = owner
+    if content_type:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(API + path, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
+            return response.status, response.headers, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.headers, error.read()
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def wait_for_live():
+    for attempt in range(8):
+        try:
+            with urllib.request.urlopen(FRONTEND + "/", timeout=TIMEOUT) as response:
+                page = response.read()
+                frontend_ok = response.status == 200 and b'id="upload-form"' in page
+            status, _, data = request("GET", "/api/health")
+            health = json.loads(data) if status == 200 else {}
+            if frontend_ok and health.get("status") == "ok" and health.get("ffmpeg") and health.get("ffprobe"):
+                return
+        except (OSError, ValueError):
+            pass
+        if attempt < 7:
+            time.sleep(min(5 * (attempt + 1), 20))
+    raise RuntimeError("Frontend or FFmpeg-enabled API did not become healthy")
+
+
+def main():
+    owner = secrets.token_urlsafe(48)
+    second_owner = secrets.token_urlsafe(48)
+    job_id = None
+    require(FRONTEND.startswith("https://") and API.startswith("https://"), "HTTPS deployment URLs required")
+    print(f"Checking frontend {FRONTEND} and API {API}; workflow revision {os.environ.get('SOURCE_REVISION', 'unknown')}")
+    try:
+        wait_for_live()
+        status, headers, _ = request("OPTIONS", "/api/jobs", origin=True)
+        require(status in (200, 204) and headers.get("Access-Control-Allow-Origin") == FRONTEND,
+                "CORS preflight failed")
+        status, headers, data = request("POST", "/api/upload-tickets", owner=owner)
+        require(status == 201 and headers.get("Access-Control-Allow-Origin") == FRONTEND, "Upload ticket failed")
+        ticket = json.loads(data)["ticket"]
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "smoke.mp4"
+            output = Path(directory) / "result.mp4"
+            subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                            "-i", "testsrc2=size=160x90:rate=12", "-t", "1", "-c:v", "libx264",
+                            "-pix_fmt", "yuv420p", "-y", str(source)], check=True, timeout=30)
+            boundary = "smoke" + secrets.token_hex(12)
+            fields = {"owner_key": owner, "operation": "convert", "preset": "360p"}
+            body = b"".join(
+                ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + key +
+                 "\"\r\n\r\n" + value + "\r\n").encode()
+                for key, value in fields.items()
+            )
+            body += ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"video\"; "
+                     "filename=\"smoke.mp4\"\r\nContent-Type: video/mp4\r\n\r\n").encode()
+            body += source.read_bytes() + ("\r\n--" + boundary + "--\r\n").encode()
+            status, _, data = request("POST", "/api/upload-tickets/" + ticket, owner=owner, body=body,
+                                      content_type="multipart/form-data; boundary=" + boundary)
+            require(status == 201, "Upload failed")
+            job_id = json.loads(data)["id"]
+            for _ in range(36):
+                status, _, data = request("GET", "/api/jobs", owner=owner)
+                require(status == 200, "Job polling failed")
+                jobs = json.loads(data)
+                job = next((item for item in jobs if item["id"] == job_id), None)
+                require(job is not None, "Uploaded job missing")
+                if job["status"] in ("Done", "Failed", "Cancelled"):
+                    break
+                time.sleep(5)
+            require(job["status"] == "Done", "Conversion did not finish")
+            status, _, _ = request("POST", f"/api/jobs/{job_id}/media-token", owner=second_owner)
+            require(status == 404, "Second guest obtained a media token")
+            status, _, data = request("POST", f"/api/jobs/{job_id}/media-token", owner=owner)
+            require(status == 200, "Signed media token failed")
+            token = json.loads(data)["token"]
+            status, _, media = request("GET", f"/api/download/{job_id}?token=" +
+                                       urllib.parse.quote(token), origin=False)
+            require(status == 200 and media, "Signed download failed")
+            output.write_bytes(media)
+            probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                    "-show_entries", "stream=codec_name", "-of", "json", str(output)],
+                                   capture_output=True, text=True, check=True, timeout=20)
+            require(json.loads(probe.stdout)["streams"][0]["codec_name"] == "h264", "Output is not H.264 MP4")
+        print("Live upload, conversion, isolation, signed download and ffprobe passed")
+    finally:
+        if job_id:
+            try:
+                status, _, _ = request("DELETE", f"/api/jobs/{job_id}", owner=owner)
+                require(status == 200, "Test job cleanup failed")
+            except Exception as error:
+                raise RuntimeError("Test job cleanup failed") from error
+
+
+if __name__ == "__main__":
+    main()
