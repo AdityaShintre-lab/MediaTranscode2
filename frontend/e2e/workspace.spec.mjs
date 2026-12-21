@@ -112,3 +112,23 @@ test('failed browser conversion asks before uploading and cancellation sends no 
   await expect(page.locator('#form-message')).toContainText('Server upload cancelled');
   expect(uploads).toEqual([]);
 });
+
+test('accepting browser fallback uploads once and completes the server job', async ({ page }, testInfo) => {
+  const uploads = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && /\/api\/upload-tickets\/[^/]+$/.test(request.url())) uploads.push(request.url());
+  });
+  await page.addInitScript(() => {
+    window.Worker = class { constructor() { throw new Error('Unsupported codec'); } };
+  });
+  await page.goto('/');
+  await page.locator('[data-page="upload"]').click();
+  await page.locator('#video-file').setInputFiles(await sample(testInfo));
+  page.once('dialog', async dialog => {
+    expect(dialog.message()).toContain('Unsupported codec');
+    await dialog.accept();
+  });
+  await page.locator('#upload-button').click();
+  await expect(page.locator('#queue-list .status.Done')).toHaveCount(1, { timeout: 45_000 });
+  expect(uploads).toHaveLength(1);
+});
