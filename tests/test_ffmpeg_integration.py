@@ -120,6 +120,21 @@ class FFmpegIntegrationTests(unittest.TestCase):
             self.run_upload({"preset": "720p", "trim_start": "0.5", "trim_end": "1.5", "verify_duration": 1.0})
         self.assertTrue(any(abs(call.args[2] - 1_000_000) < 1 for call in runner.call_args_list))
 
+    def test_short_excerpt_from_long_source_passes_output_validation(self):
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as fixture:
+            path = fixture.name
+        try:
+            subprocess.run([
+                "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=10", "-t", "10",
+                "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", "-c:a", "aac", path,
+            ], check=True, timeout=30)
+            with open(path, "rb") as source:
+                self.run_upload({"video_bytes": source.read(), "trim_start": "2", "trim_end": "3",
+                                 "verify_duration": 1.0})
+        finally:
+            os.remove(path)
+
     def test_trimmed_export_starts_and_ends_at_requested_frames(self):
         with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as fixture:
             path = fixture.name

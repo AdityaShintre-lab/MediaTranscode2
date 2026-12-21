@@ -586,7 +586,7 @@ def job_snapshot_locked(job):
     return snapshot
 
 
-def validate_output(output, source_info):
+def validate_output(output, source_info, expected_duration=None):
     """Reject empty, unreadable, or obviously incomplete MP4 output files."""
     try:
         if not output.is_file() or output.stat().st_size == 0:
@@ -596,8 +596,9 @@ def validate_output(output, source_info):
         return "ffprobe failed"
     if result["width"] < 2 or result["height"] < 2 or result["width"] % 2 or result["height"] % 2:
         return "bad dimensions"
-    allowed_difference = max(2, 0.05 * source_info["duration"])
-    if abs(result["duration"] - source_info["duration"]) > allowed_difference:
+    duration = source_info["duration"] if expected_duration is None else expected_duration
+    allowed_difference = max(2, 0.05 * duration)
+    if abs(result["duration"] - duration) > allowed_difference:
         return "duration mismatch"
     return None
 
@@ -987,7 +988,9 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             if code != 0 or not output.is_file() or output.stat().st_size > target_cap:
                 raise JobError("Could not fit this video under the target. Choose a larger size.")
 
-        validation_error = None if encoder_name == "copy" else validate_output(output, info)
+        expected_duration = ((trim_end if trim_end is not None else info.get("duration_exact", info["duration"]))
+                             - (trim_start or 0)) if trim_start is not None or trim_end is not None else None
+        validation_error = None if encoder_name == "copy" else validate_output(output, info, expected_duration)
         if validation_error:
             app.logger.warning("Output validation failed for job %s: %s", job_id, validation_error)
             raise RetryableJobError("The converted file was incomplete. Retry if available.")
@@ -1657,7 +1660,7 @@ def begin_chunked_upload(upload_id, extension):
             not isinstance(name, str) or not 0 < len(name) <= 512 or Path(name).suffix.lower() != "." + extension or
             not isinstance(fields, dict)):
         return jsonify(error="Invalid upload size, filename or format."), 400
-    accepted_fields = {"preset", "presets", "operation", "compression", "target_size_mb", "enhance"}
+    accepted_fields = {"preset", "presets", "operation", "compression", "target_size_mb", "enhance", "trim_start", "trim_end"}
     if any(field not in accepted_fields or not isinstance(value, str) or len(value) > 80 for field, value in fields.items()):
         return jsonify(error="Invalid conversion settings."), 400
     try:
