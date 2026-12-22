@@ -11,7 +11,7 @@ click==8.5.1
 cryptography==51.0.1
 filelock==4.6.2
 google-auth==2.63.7
-gunicorn==23.0.0
+gunicorn==27.0.1
 idna==3.22
 itsdangerous==2.2.0
 packaging==26.4
