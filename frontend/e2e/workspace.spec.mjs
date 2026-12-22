@@ -63,8 +63,7 @@ test('mobile navigation and the cinematic intro remain usable', async ({ page })
   await page.locator('#compression').selectOption('target');
   await expect(page.locator('#target-size-field')).toBeVisible();
   await page.goto('/?intro=1');
-  await expect(page.locator('#skip-intro')).toBeVisible();
-  await page.locator('#skip-intro').click();
+  await page.keyboard.press('Escape');
   await expect(page.locator('#library-page')).toBeVisible();
   expect(errors).toEqual([]);
 });
@@ -89,4 +88,14 @@ test('automatic excerpt controls route a valid range to the server', async ({ pa
   await expect(page.locator('#queue-page')).toHaveClass(/active-page/);
   await expect(page.locator('#queue-list .status.Done')).toHaveCount(1, { timeout: 45_000 });
   expect(uploads.length).toBeGreaterThan(0);
+});
+
+test('visible Skip intro control opens the workspace', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.goto('/?intro=1');
+  const skip = page.locator('#skip-intro');
+  await expect(skip).toBeVisible();
+  await skip.click();
+  await expect(page.locator('#library-page')).toBeVisible();
+  await expect(page.locator('#app')).not.toHaveClass(/is-entering/);
 });
