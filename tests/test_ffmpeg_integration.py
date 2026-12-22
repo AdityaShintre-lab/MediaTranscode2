@@ -26,6 +26,44 @@ def test_subtitle_tail_does_not_invalidate_video_conversion(tmp_path):
     assert info["mapped_duration_exact"] == 1.0
     assert validate_output(output, info) is None
 
+    from backend.app import app, OWNER_KEY_MIN_LENGTH
+    client = app.test_client()
+    owner = "s" * OWNER_KEY_MIN_LENGTH
+    response = client.post("/api/upload", data={"video": (io.BytesIO(source.read_bytes()), "subtitle-tail.mkv"), "owner_key": owner, "preset": "480p"})
+    assert response.status_code == 201, response.get_data(as_text=True)
+    job_id = response.json["id"]
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        job = client.get("/api/jobs", headers={"X-Owner-Key": owner}).json
+        status = next(item["status"] for item in job if item["id"] == job_id)
+        if status in ("Done", "Failed"):
+            break
+        time.sleep(0.1)
+    assert status == "Done"
+
+
+def test_nonzero_start_uses_mapped_timeline(tmp_path):
+    import subprocess
+    video = tmp_path / "video.mkv"
+    delayed = tmp_path / "delayed.mkv"
+    output = tmp_path / "output.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=25", "-t", "1", "-c:v", "libx264", str(video)], check=True)
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-itsoffset", "1", "-i", str(video), "-c", "copy", str(delayed)], check=True)
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(delayed), "-map", "0:v:0", "-c:v", "libx264", str(output)], check=True)
+    info = video_info(delayed)
+    assert float(info["start_time"]) >= 1.0
+    assert info["mapped_duration_exact"] == 1.0
+    assert validate_output(output, info) is None
+
+
+def test_mapped_duration_still_rejects_truncated_output(tmp_path):
+    import subprocess
+    source = tmp_path / "source.mkv"
+    output = tmp_path / "truncated.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=25", "-t", "3", "-c:v", "libx264", str(source)], check=True)
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(source), "-t", "1", "-map", "0:v:0", "-c:v", "libx264", str(output)], check=True)
+    assert validate_output(output, video_info(source)) == "duration mismatch"
+
 from backend.app import app, CONVERTED, UPLOADS, OWNER_KEY_MIN_LENGTH, lock, upload_attempts
 
 

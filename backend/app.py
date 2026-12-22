@@ -318,22 +318,23 @@ def video_info(path):
     video = next((s for s in streams if s.get("codec_type") == "video" and s.get("width") and not s.get("disposition", {}).get("attached_pic")), {})
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
     duration = float(data.get("format", {}).get("duration", 0))
-    mapped_ends = []
+    mapped_intervals = []
     for stream in (video, audio):
         if stream:
             try:
+                stream_start = float(stream.get("start_time", 0))
                 stream_duration = stream.get("duration")
                 if stream_duration is None:
                     tagged = stream.get("tags", {}).get("DURATION", "")
                     parts = tagged.split(":")
-                    stream_duration = (float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])) if len(parts) == 3 else 0
+                    tagged_end = (float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])) if len(parts) == 3 else 0
+                    stream_duration = tagged_end - stream_start
                 stream_duration = float(stream_duration)
-                stream_start = float(stream.get("start_time", 0))
                 if math.isfinite(stream_duration) and stream_duration > 0 and math.isfinite(stream_start):
-                    mapped_ends.append(stream_start + stream_duration)
+                    mapped_intervals.append((stream_start, stream_start + stream_duration))
             except (TypeError, ValueError):
                 pass
-    mapped_duration = max(mapped_ends, default=duration)
+    mapped_duration = (max(end for _, end in mapped_intervals) - min(start for start, _ in mapped_intervals)) if mapped_intervals else duration
     width = int(video.get("width") or 0)
     height = int(video.get("height") or 0)
     rotation = 0
