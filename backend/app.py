@@ -327,8 +327,7 @@ def video_info(path):
                 if stream_duration is None:
                     tagged = stream.get("tags", {}).get("DURATION", "")
                     parts = tagged.split(":")
-                    tagged_end = (float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])) if len(parts) == 3 else 0
-                    stream_duration = tagged_end - stream_start
+                    stream_duration = (float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])) if len(parts) == 3 else 0
                 stream_duration = float(stream_duration)
                 if math.isfinite(stream_duration) and stream_duration > 0 and math.isfinite(stream_start):
                     mapped_intervals.append((stream_start, stream_start + stream_duration))
