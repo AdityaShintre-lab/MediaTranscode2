@@ -20,10 +20,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Resolve deployment URLs
+        id: deployment
         env:
+          TARGET: ${{ inputs.target }}
           FRONTEND_URL: ${{ vars.SMOKE_FRONTEND_URL }}
           API_URL: ${{ vars.SMOKE_API_URL }}
         run: |
+          if [[ "$TARGET" == staging && -z "$FRONTEND_URL" && -z "$API_URL" ]]; then
+            echo "runner_staging=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [[ -z "$FRONTEND_URL" || -z "$API_URL" ]]; then
             echo "Set SMOKE_FRONTEND_URL and SMOKE_API_URL on the selected GitHub environment." >&2
             exit 1
@@ -32,7 +38,17 @@ jobs:
           echo "SMOKE_API_URL=$API_URL" >> "$GITHUB_ENV"
       - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install isolated staging dependencies
+        if: steps.deployment.outputs.runner_staging == 'true'
+        run: python3 -m venv "$RUNNER_TEMP/smoke-venv" && "$RUNNER_TEMP/smoke-venv/bin/pip" install -r requirements.txt -c constraints.txt
+      - name: Run isolated staging smoke
+        if: steps.deployment.outputs.runner_staging == 'true'
+        env:
+          DATA_DIR: ${{ runner.temp }}/smoke-data
+          SOURCE_REVISION: ${{ github.sha }}
+        run: "$RUNNER_TEMP/smoke-venv/bin/python" -m unittest discover -s tests -p test_live_release_smoke.py -v
       - name: Run live smoke
+        if: steps.deployment.outputs.runner_staging != 'true'
         env:
           SOURCE_REVISION: ${{ github.sha }}
           SMOKE_PREVIEW_GATEWAY: ${{ secrets.SMOKE_PREVIEW_GATEWAY }}

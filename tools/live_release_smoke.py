@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sys
 import secrets
 import subprocess
@@ -34,7 +35,8 @@ def request(method, path, *, owner=None, body=None, content_type=None, origin=Tr
         with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
             return response.status, response.headers, response.read()
     except urllib.error.HTTPError as error:
-        return error.code, error.headers, error.read()
+        with error:
+            return error.code, error.headers, error.read()
 
 
 def require(condition, message):
@@ -66,7 +68,12 @@ def main():
     ticket = None
     upload_attempted = False
     upload_name = "smoke-" + secrets.token_hex(8) + ".mp4"
-    require(FRONTEND.startswith("https://") and API.startswith("https://"), "HTTPS deployment URLs required")
+    for url in (FRONTEND, API):
+        scheme, host, path, query, fragment = urllib.parse.urlsplit(url)
+        loopback = (os.environ.get("SMOKE_RUNNER_STAGING") == "1" and scheme == "http"
+                    and re.fullmatch(r"127\.0\.0\.1:[0-9]+", host))
+        require((scheme == "https" or loopback) and host and "@" not in host and not (path or query or fragment),
+                "Deployment origins must use HTTPS or runner-local staging")
     print(f"Checking frontend {FRONTEND} and API {API}; workflow source revision {os.environ.get('SOURCE_REVISION', 'unknown')} (deployment revision must be checked in hosting)")
     try:
         wait_for_live()

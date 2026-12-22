@@ -1,51 +1,56 @@
-"""Exercise the deployment smoke client against the real Flask API locally."""
+"""Run the release smoke client against a frontend and API over HTTP."""
 
-import io
-import importlib
 import os
-import tempfile
-import urllib.error
-import urllib.request
+import re
+import runpy
+import shutil
+import threading
+import unittest
+from contextlib import contextmanager
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+from werkzeug.serving import WSGIRequestHandler, make_server
 
-def test_live_release_smoke_locally():
-    with tempfile.TemporaryDirectory() as directory:
-        frontend = "https://smoke.example"
-        api = "https://api.smoke.example"
-        with patch.dict(os.environ, {
-            "DATA_DIR": directory,
-            "CORS_ORIGINS": frontend,
-            "SMOKE_FRONTEND_URL": frontend,
-            "SMOKE_API_URL": api,
-        }):
-            backend = importlib.import_module("backend.app")
-            smoke = importlib.import_module("tools.live_release_smoke")
-            client = backend.app.test_client()
+from backend import app as backend
 
-            class Result(io.BytesIO):
-                def __init__(self, response):
-                    super().__init__(response.data)
-                    self.status = response.status_code
-                    self.headers = response.headers
 
-                def __enter__(self):
-                    return self
+ROOT = Path(__file__).resolve().parents[1]
 
-                def __exit__(self, *_):
-                    self.close()
 
-            def local_urlopen(req, timeout=None):
-                if isinstance(req, str):
-                    return Result(client.get("/"))
-                headers = dict(req.header_items())
-                response = client.open(req.full_url.removeprefix(api), method=req.get_method(),
-                                       data=req.data, headers=headers)
-                if response.status_code >= 400:
-                    raise urllib.error.HTTPError(req.full_url, response.status_code, "", response.headers,
-                                                 io.BytesIO(response.data))
-                return Result(response)
+class SmokeRequestHandler(WSGIRequestHandler):
+    def log_request(self, code="-", size="-"):
+        # Download URLs contain short-lived guest tokens.
+        pass
 
-            with patch.object(urllib.request, "urlopen", side_effect=local_urlopen):
-                smoke.main()
+
+@contextmanager
+def serving(server):
+    with server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is required")
+class LiveReleaseSmokeTests(unittest.TestCase):
+    def test_guest_release_flow_over_http(self):
+        handler = partial(SimpleHTTPRequestHandler, directory=ROOT / "frontend")
+        with serving(ThreadingHTTPServer(("127.0.0.1", 0), handler)) as frontend:
+            with serving(make_server("127.0.0.1", 0, backend.app, threaded=True,
+                                     request_handler=SmokeRequestHandler)) as api:
+                with patch.multiple(backend, ALLOWED_ORIGINS=[re.compile(re.escape(frontend))],
+                                    ALLOW_ANY_ORIGIN=False, STAGING_PREVIEW=False):
+                    with patch.dict(os.environ, {
+                        "SMOKE_FRONTEND_URL": frontend,
+                        "SMOKE_API_URL": api,
+                        "SMOKE_RUNNER_STAGING": "1",
+                        "SMOKE_PREVIEW_GATEWAY": "",
+                    }):
+                        runpy.run_path(str(ROOT / "tools" / "live_release_smoke.py"), run_name="__main__")
