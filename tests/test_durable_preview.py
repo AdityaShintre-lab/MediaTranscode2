@@ -59,7 +59,7 @@ client=app.test_client()
 headers={"X-Owner-Key":"a"*64}
 route="/api/chunked-uploads/"+"1"*32+"/mp4"
 data=Path(os.environ["FIXTURE"]).read_bytes()
-details={"size":len(data),"filename":"fixture.mp4","fields":{"preset":"480p","presets":"480p"}}
+details={"size":len(data),"filename":"fixture.mp4","fields":{"preset":"480p","presets":"480p","trim_start":"0.2","trim_end":"0.7"}}
 r=client.post(route,json=details,headers=headers)
 assert r.status_code==200 and r.json["parts"]==[],r.json
 chunk=data[:r.json["part_bytes"]]
@@ -79,7 +79,7 @@ client=app.test_client()
 headers={"X-Owner-Key":"a"*64}
 route="/api/chunked-uploads/"+"1"*32+"/mp4"
 data=Path(os.environ["FIXTURE"]).read_bytes()
-details={"size":len(data),"filename":"fixture.mp4","fields":{"preset":"480p","presets":"480p"}}
+details={"size":len(data),"filename":"fixture.mp4","fields":{"preset":"480p","presets":"480p","trim_start":"0.2","trim_end":"0.7"}}
 r=client.post(route,json=details,headers=headers)
 assert r.status_code==200 and len(r.json["parts"])==1,r.json
 chunk=data[r.json["part_bytes"]:]
@@ -95,6 +95,7 @@ with patch("backend.app.JOB_EXECUTOR.submit") as submit:
     assert reads==[0],reads
     assert not list(UPLOADS.glob("*.upload-cache"))
     assert r.status_code==201 and len(r.json["jobs"])==1,r.json
+    assert r.json["jobs"][0]["trim_start"]==0.2 and r.json["jobs"][0]["trim_end"]==0.7,r.json
     again=client.post(route+"/finish",headers=headers)
     assert again.status_code==200 and again.json["id"]==r.json["id"],again.json
     assert submit.call_count==1
@@ -117,9 +118,10 @@ file=Path(os.environ["DATA_DIR"])/"download.mp4"
 r=client.get("/api/download/"+job["id"],headers=headers)
 assert r.status_code==200
 file.write_bytes(r.data)
-probe=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams","-of","json",str(file)]))
+probe=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams","-show_format","-of","json",str(file)]))
 v=next(s for s in probe["streams"] if s["codec_type"]=="video")
 assert v["height"]==480 and v["codec_name"]=="h264",v
+assert abs(float(probe["format"]["duration"])-0.5)<0.2,probe["format"]
 assert client.get("/api/jobs",headers={"X-Owner-Key":"b"*64}).json==[]
 # Wait for final cleanup before removing the temporary processor filesystem.
 for _ in range(60):
@@ -141,6 +143,7 @@ assert client.get("/api/download/"+job["id"],headers={"X-Owner-Key":"b"*64}).sta
 token=client.post("/api/jobs/"+job["id"]+"/media-token",headers=headers).json["token"]
 r=client.get("/api/download/"+job["id"]+"?token="+token)
 assert r.status_code==200 and path.is_file()
+r.close()
 assert client.delete("/api/jobs/"+job["id"],headers=headers).status_code==200
 assert not durable_media.file_info(file_key("out",path))
 assert not durable_media.read()

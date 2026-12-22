@@ -42,7 +42,7 @@ export function startResumableUpload(base, form, ownerKey, progress, storage = l
         if (!extension || !["mp4", "mov", "mkv"].includes(extension))
             throw new Error("Only MP4, MOV and MKV files are supported.");
         const fields = {};
-        for (const key of ["preset", "presets", "operation", "compression", "target_size_mb", "enhance"]) {
+        for (const key of ["preset", "presets", "operation", "compression", "target_size_mb", "enhance", "trim_start", "trim_end"]) {
             const value = form.get(key);
             if (typeof value === "string")
                 fields[key] = value;

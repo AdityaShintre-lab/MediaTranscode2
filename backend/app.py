@@ -586,7 +586,7 @@ def job_snapshot_locked(job):
     return snapshot
 
 
-def validate_output(output, source_info):
+def validate_output(output, source_info, expected_duration=None):
     """Reject empty, unreadable, or obviously incomplete MP4 output files."""
     try:
         if not output.is_file() or output.stat().st_size == 0:
@@ -596,8 +596,9 @@ def validate_output(output, source_info):
         return "ffprobe failed"
     if result["width"] < 2 or result["height"] < 2 or result["width"] % 2 or result["height"] % 2:
         return "bad dimensions"
-    allowed_difference = max(2, 0.05 * source_info["duration"])
-    if abs(result["duration"] - source_info["duration"]) > allowed_difference:
+    duration = source_info["duration"] if expected_duration is None else expected_duration
+    allowed_difference = max(2, 0.05 * duration)
+    if abs(result["duration"] - duration) > allowed_difference:
         return "duration mismatch"
     return None
 
@@ -782,7 +783,7 @@ def encode_checkpoints(job_id, source, output, command_prefix, filters, video_ar
 
 
 def convert(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0,
-            *, source_info=None):
+            trim_start=None, trim_end=None, *, source_info=None):
     source, output = Path(source), Path(output)
     try:
         if is_cancelled(job_id):
@@ -859,6 +860,10 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         if limit_memory:
             command_prefix += ["-threads", "1", "-filter_threads", "1"]
         command_prefix += ["-i", str(source)]
+        if trim_start is not None or trim_end is not None:
+            start = trim_start or 0
+            end = trim_end if trim_end is not None else info.get("duration_exact", info["duration"])
+            command_prefix += ["-ss", str(start), "-t", str(end - start)]
         if operation == "compress" and (
             not COMPRESSION_MEMORY_PROFILE or info["width"] % 2 or info["height"] % 2
         ):
@@ -870,7 +875,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         # Compression (including target-size) must retain its original audio budget.
         encode_audio_args = ["-c:a", "aac", "-b:a", "128k" if operation == "compress" else "192k"]
         audio_args = (
-            ["-c:a", "copy"] if operation == "convert" and info.get("copy_compatible_audio")
+            ["-c:a", "copy"] if operation == "convert" and trim_start is None and trim_end is None and info.get("copy_compatible_audio")
             else encode_audio_args
         )
         audio_fallback = encode_audio_args if audio_args != encode_audio_args and info.get("has_audio") else None
@@ -878,7 +883,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             "-movflags", "+faststart",
             "-progress", "pipe:1", "-nostats", str(output)
         ]
-        total = info.get("duration_exact", info["duration"]) * 1_000_000
+        total = ((trim_end if trim_end is not None else info.get("duration_exact", info["duration"])) - (trim_start or 0)) * 1_000_000
 
         # Native Windows builds may have Intel Quick Sync. Try it first, but always
         # retry with the portable CPU encoder if the driver/device is unavailable.
@@ -898,7 +903,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
         else:
             # When the source already fits the requested preset, copying compatible video
             # avoids both encoder work and another lossy compression pass.
-            if video_filters is None and info.get("copy_compatible_video"):
+            if trim_start is None and trim_end is None and video_filters is None and info.get("copy_compatible_video"):
                 copy_audio_args = ["-c:a", "copy"] if info.get("copy_compatible_audio") else audio_args
                 encoder_attempts.append(("copy", copy_audio_args + ["-c:v", "copy"]))
             if os.name == "nt":
@@ -914,7 +919,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
 
         checkpoint_preset = (preset == "720p" and not enhance) or (preset == "1080p" and enhancement_applied)
         shape = checkpoint_shape(info) if (
-            operation == "convert" and checkpoint_preset and not info.get("is_hdr")
+            operation == "convert" and trim_start is None and trim_end is None and checkpoint_preset and not info.get("is_hdr")
             and encoder_attempts[0][0] != "copy"
         ) else None
         if shape:
@@ -983,7 +988,9 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             if code != 0 or not output.is_file() or output.stat().st_size > target_cap:
                 raise JobError("Could not fit this video under the target. Choose a larger size.")
 
-        validation_error = None if encoder_name == "copy" else validate_output(output, info)
+        expected_duration = ((trim_end if trim_end is not None else info.get("duration_exact", info["duration"]))
+                             - (trim_start or 0)) if trim_start is not None or trim_end is not None else None
+        validation_error = None if encoder_name == "copy" else validate_output(output, info, expected_duration)
         if validation_error:
             app.logger.warning("Output validation failed for job %s: %s", job_id, validation_error)
             raise RetryableJobError("The converted file was incomplete. Retry if available.")
@@ -1062,7 +1069,7 @@ def flush_deferred_locked():
 
 
 def run_job(job_id, source, output, preset, enhance=False, operation="convert", compression="balanced", target_size_mb=0,
-            *, allow_retry=True, source_info=None):
+            trim_start=None, trim_end=None, *, allow_retry=True, source_info=None):
     can_retry = False
     try:
         with slots:
@@ -1090,6 +1097,7 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
                     can_retry = True
                     return
             can_retry = convert(job_id, source, output, preset, enhance, operation, compression, target_size_mb,
+                                trim_start, trim_end,
                                 source_info=source_info)
     finally:
         with lock:
@@ -1102,7 +1110,7 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
                     app.logger.exception("Could not remove incomplete output")
             if allow_retry and can_retry and current and current.get("status") == "Failed":
                 retain_retry_source_locked(job_id, source, output,
-                                           (preset, enhance, operation, compression, target_size_mb))
+                                           (preset, enhance, operation, compression, target_size_mb, trim_start, trim_end))
             try:
                 finalize_job_locked(job_id, source, output)
             except JobStoreError:
@@ -1130,6 +1138,7 @@ def stored_job_args(job):
     return (
         job["preset"], job.get("enhance_requested", False), job["operation"],
         job.get("compression") or "balanced", Decimal(str(job.get("target_size_value", job.get("target_size_mb", 0)))),
+        job.get("trim_start"), job.get("trim_end"),
     )
 
 
@@ -1430,6 +1439,19 @@ def upload(ticket=None, *, prepared_source=None, prepared_form=None, group_id=No
         original_source.unlink(missing_ok=True)
         return jsonify(error=f"Videos longer than {MAX_VIDEO_DURATION_SECONDS // 60} minutes are not currently supported."), 400
 
+    trim_start = trim_end = None
+    if form.get("trim_start", "") != "" or form.get("trim_end", "") != "":
+        try:
+            if operation != "convert":
+                raise ValueError()
+            trim_start = float(form["trim_start"]) if form.get("trim_start", "") != "" else 0.0
+            trim_end = float(form["trim_end"]) if form.get("trim_end", "") != "" else details.get("duration_exact", details["duration"])
+            if not math.isfinite(trim_start) or not math.isfinite(trim_end) or not 0 <= trim_start < trim_end <= details.get("duration_exact", details["duration"]):
+                raise ValueError()
+        except ValueError:
+            original_source.unlink(missing_ok=True)
+            return jsonify(error="Choose valid start and end times within the source video."), 400
+
     if operation == "compress":
         try:
             require_supported_compression_size(details)
@@ -1503,6 +1525,7 @@ def upload(ticket=None, *, prepared_source=None, prepared_form=None, group_id=No
                 "filename": safe_name, "size": source_size,
                 "preset": selected_preset, "operation": operation, "compression": compression if operation == "compress" else "",
                 "target_size_mb": float(target_size_mb) if compression == "target" else 0,
+                "trim_start": trim_start, "trim_end": trim_end,
                 "status": "Queued", "progress": 0,
                 "duration": details["duration"], "resolution": details["resolution"],
                 "input_width": details.get("width", 0), "input_height": details.get("height", 0),
@@ -1529,7 +1552,7 @@ def upload(ticket=None, *, prepared_source=None, prepared_form=None, group_id=No
     try:
         for job_id, source, output, selected_preset in jobs_to_submit:
             JOB_EXECUTOR.submit(run_job, job_id, source, output, selected_preset, enhance, operation,
-                                compression, target_size_mb, source_info=details)
+                                compression, target_size_mb, trim_start, trim_end, source_info=details)
             submitted += 1
     except RuntimeError:
         # Workers already accepted by the executor release their own references.
@@ -1637,7 +1660,7 @@ def begin_chunked_upload(upload_id, extension):
             not isinstance(name, str) or not 0 < len(name) <= 512 or Path(name).suffix.lower() != "." + extension or
             not isinstance(fields, dict)):
         return jsonify(error="Invalid upload size, filename or format."), 400
-    accepted_fields = {"preset", "presets", "operation", "compression", "target_size_mb", "enhance"}
+    accepted_fields = {"preset", "presets", "operation", "compression", "target_size_mb", "enhance", "trim_start", "trim_end"}
     if any(field not in accepted_fields or not isinstance(value, str) or len(value) > 80 for field, value in fields.items()):
         return jsonify(error="Invalid conversion settings."), 400
     try:
