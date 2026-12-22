@@ -54,6 +54,20 @@ def test_nonzero_start_uses_mapped_timeline(tmp_path):
     assert float(info["start_time"]) >= 1.0
     assert info["mapped_duration_exact"] == 1.0
     assert validate_output(output, info) is None
+    from backend.app import app, OWNER_KEY_MIN_LENGTH
+    client = app.test_client()
+    owner = "n" * OWNER_KEY_MIN_LENGTH
+    response = client.post("/api/upload", data={"video": (io.BytesIO(delayed.read_bytes()), "delayed.mkv"), "owner_key": owner, "preset": "480p"})
+    assert response.status_code == 201, response.get_data(as_text=True)
+    job_id = response.json["id"]
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        job = client.get("/api/jobs", headers={"X-Owner-Key": owner}).json
+        status = next(item["status"] for item in job if item["id"] == job_id)
+        if status in ("Done", "Failed"):
+            break
+        time.sleep(0.1)
+    assert status == "Done"
 
 
 def test_mapped_duration_still_rejects_truncated_output(tmp_path):
