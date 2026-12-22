@@ -18,7 +18,7 @@ API = os.environ["SMOKE_API_URL"].rstrip("/")
 TIMEOUT = 20
 
 
-def request(method, path, *, owner=None, body=None, content_type=None, origin=True):
+def request(method, path, *, owner=None, body=None, content_type=None, origin=True, extra_headers=None):
     headers = {"Origin": FRONTEND if origin is True else origin} if origin else {}
     gateway = os.environ.get("SMOKE_PREVIEW_GATEWAY", "")
     if gateway:
@@ -27,6 +27,8 @@ def request(method, path, *, owner=None, body=None, content_type=None, origin=Tr
         headers["X-Owner-Key"] = owner
     if content_type:
         headers["Content-Type"] = content_type
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(API + path, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
@@ -68,9 +70,18 @@ def main():
     print(f"Checking frontend {FRONTEND} and API {API}; workflow source revision {os.environ.get('SOURCE_REVISION', 'unknown')} (deployment revision must be checked in hosting)")
     try:
         wait_for_live()
-        status, headers, _ = request("OPTIONS", "/api/jobs", origin=True)
+        upload_headers = "content-type, x-owner-key"
+        if os.environ.get("SMOKE_PREVIEW_GATEWAY"):
+            upload_headers += ", x-preview-gateway"
+        status, headers, _ = request("OPTIONS", "/api/upload-tickets/preflight", origin=True,
+                                      extra_headers={"Access-Control-Request-Method": "POST",
+                                                     "Access-Control-Request-Headers": upload_headers})
         require(status in (200, 204) and headers.get("Access-Control-Allow-Origin") == FRONTEND,
                 "CORS preflight failed")
+        allowed_methods = {part.strip().upper() for part in headers.get("Access-Control-Allow-Methods", "").split(",")}
+        allowed_headers = {part.strip().lower() for part in headers.get("Access-Control-Allow-Headers", "").split(",")}
+        require("POST" in allowed_methods and set(upload_headers.split(", ")) <= allowed_headers,
+                "CORS upload method or headers not allowed")
         status, headers, _ = request("OPTIONS", "/api/jobs", origin="https://untrusted.invalid")
         require(status == 403 and not headers.get("Access-Control-Allow-Origin"), "CORS rejected-origin check failed")
         status, headers, data = request("POST", "/api/upload-tickets", owner=owner)
@@ -83,7 +94,7 @@ def main():
                             "-i", "testsrc2=size=160x90:rate=12", "-t", "1", "-c:v", "libx264",
                             "-pix_fmt", "yuv420p", "-y", str(source)], check=True, timeout=30)
             boundary = "smoke" + secrets.token_hex(12)
-            fields = {"owner_key": owner, "operation": "convert", "preset": "360p"}
+            fields = {"owner_key": owner, "operation": "convert", "preset": "480p"}
             body = b"".join(
                 ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + key +
                  "\"\r\n\r\n" + value + "\r\n").encode()
