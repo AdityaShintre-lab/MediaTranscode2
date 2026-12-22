@@ -8,7 +8,23 @@ import time
 import unittest
 from unittest.mock import patch
 
-from backend.app import run_ffmpeg, saved_parts
+from backend.app import run_ffmpeg, saved_parts, video_info, validate_output
+
+
+def test_subtitle_tail_does_not_invalidate_video_conversion(tmp_path):
+    import subprocess
+    source_video = tmp_path / "video.mkv"
+    subtitle = tmp_path / "subtitle.srt"
+    source = tmp_path / "with-subtitle.mkv"
+    output = tmp_path / "output.mp4"
+    subtitle.write_text("1\n00:00:00,000 --> 00:00:02,000\nhello\n", encoding="utf-8")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=25", "-t", "1", "-c:v", "libx264", str(source_video)], check=True)
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(source_video), "-i", str(subtitle), "-map", "0:v", "-map", "1:s", "-c", "copy", str(source)], check=True)
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(source), "-map", "0:v:0", "-sn", "-dn", "-c:v", "libx264", str(output)], check=True)
+    info = video_info(source)
+    assert info["duration_exact"] == 2.0
+    assert info["mapped_duration_exact"] == 1.0
+    assert validate_output(output, info) is None
 
 from backend.app import app, CONVERTED, UPLOADS, OWNER_KEY_MIN_LENGTH, lock, upload_attempts
 

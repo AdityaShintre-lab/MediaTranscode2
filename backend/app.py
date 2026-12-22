@@ -308,8 +308,8 @@ def video_info(path):
     command = [
         "ffprobe", "-v", "error", "-protocol_whitelist", "file",
         "-f", input_demuxer(path), "-show_entries",
-        "format=duration:stream=codec_type,codec_name,codec_tag_string,profile,pix_fmt,level,field_order,width,height,color_transfer,avg_frame_rate,r_frame_rate,nb_frames,start_time"
-        ":stream_disposition=attached_pic:stream_side_data=side_data_type,rotation:stream_tags=rotate", "-of", "json", str(path)
+        "format=duration:stream=codec_type,codec_name,codec_tag_string,profile,pix_fmt,level,field_order,width,height,color_transfer,avg_frame_rate,r_frame_rate,nb_frames,start_time,duration"
+        ":stream_disposition=attached_pic:stream_side_data=side_data_type,rotation:stream_tags=rotate,DURATION", "-of", "json", str(path)
     ]
     result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=30)
     import json
@@ -318,6 +318,22 @@ def video_info(path):
     video = next((s for s in streams if s.get("codec_type") == "video" and s.get("width") and not s.get("disposition", {}).get("attached_pic")), {})
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
     duration = float(data.get("format", {}).get("duration", 0))
+    mapped_ends = []
+    for stream in (video, audio):
+        if stream:
+            try:
+                stream_duration = stream.get("duration")
+                if stream_duration is None:
+                    tagged = stream.get("tags", {}).get("DURATION", "")
+                    parts = tagged.split(":")
+                    stream_duration = (float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])) if len(parts) == 3 else 0
+                stream_duration = float(stream_duration)
+                stream_start = float(stream.get("start_time", 0))
+                if math.isfinite(stream_duration) and stream_duration > 0 and math.isfinite(stream_start):
+                    mapped_ends.append(stream_start + stream_duration)
+            except (TypeError, ValueError):
+                pass
+    mapped_duration = max(mapped_ends, default=duration)
     width = int(video.get("width") or 0)
     height = int(video.get("height") or 0)
     rotation = 0
@@ -339,6 +355,7 @@ def video_info(path):
     return {
         "duration": round(duration, 1),
         "duration_exact": duration,
+        "mapped_duration_exact": mapped_duration,
         "frame_rate": video.get("avg_frame_rate", ""),
         "nominal_rate": video.get("r_frame_rate", ""),
         "frame_count": _safe_int(video.get("nb_frames")),
@@ -598,7 +615,7 @@ def validate_output(output, source_info):
         return "ffprobe failed"
     if result["width"] < 2 or result["height"] < 2 or result["width"] % 2 or result["height"] % 2:
         return "bad dimensions"
-    source_duration = source_info.get("duration_exact", source_info["duration"])
+    source_duration = source_info.get("mapped_duration_exact", source_info.get("duration_exact", source_info["duration"]))
     result_duration = result.get("duration_exact", result["duration"])
     allowed_difference = max(0.1, min(2, 0.2 * source_duration), 0.05 * source_duration)
     if abs(result_duration - source_duration) > allowed_difference:
