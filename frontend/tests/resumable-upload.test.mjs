@@ -155,3 +155,17 @@ test("a cancelled reservation clears its obsolete browser resume ID", async t =>
   assert.equal(storage.data.size,0);
   assert.deepEqual(await start().result,{jobs:[{id:"new"}]});
 });
+
+test("provider retry-after beyond the automatic retry budget preserves the upload", async t => {
+  const storage=memoryStorage();
+  let attempts=0;
+  t.after(()=>{globalThis.fetch=originalFetch;});
+  globalThis.fetch=async ()=>{
+    attempts++;
+    return new Response("provider busy",{status:429,headers:{"Retry-After":"120"}});
+  };
+  await assert.rejects(startResumableUpload("https://example.test",sampleForm(),"a".repeat(64),()=>{},storage).result,
+    {status:429,retryable:true,retryAfterMs:120000});
+  assert.equal(attempts,1);
+  assert.equal(storage.data.size,1);
+});

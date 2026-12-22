@@ -44,3 +44,30 @@ test('worker startup failure terminates the worker', async () => {
   await assert.rejects(startConversion(w, file, options, () => {}).result, /Browser conversion failed/);
   assert.equal(w.terminated, 1);
 });
+
+test('invalid worker result fails rather than exposing a corrupt download', async () => {
+  const w = worker();
+  const task = startConversion(w, file, options, () => {});
+  w.onmessage({data: {buffer: new ArrayBuffer(0), width: 1280, height: 720, duration: 1}});
+  await assert.rejects(task.result, /invalid video/);
+  assert.equal(w.terminated, 1);
+});
+
+test('malformed worker message terminates the task', async () => {
+  const w = worker();
+  const task = startConversion(w, file, options, () => {});
+  w.onmessage({data: null});
+  await assert.rejects(task.result, /invalid response/);
+  assert.equal(w.terminated, 1);
+});
+
+test('repeated or regressing progress does not extend idle time', async () => {
+  const w = worker(), values = [];
+  const task = startConversion(w, file, options, value => values.push(value), 30, 1000);
+  w.onmessage({data: {progress: 20}});
+  const interval = setInterval(() => w.onmessage?.({data: {progress: 10}}), 5);
+  try {
+    await assert.rejects(task.result, /too long/);
+    assert.deepEqual(values, [20]);
+  } finally { clearInterval(interval); }
+});

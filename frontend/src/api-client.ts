@@ -1,10 +1,16 @@
 const DEFAULT_TIMEOUT_MS = 90_000;
 
 export class ApiRequestError extends Error {
-  constructor(message: string, public readonly status?: number, public readonly retryable = false) {
+  constructor(message: string, public readonly status?: number, public readonly retryable = false, public readonly retryAfterMs?: number) {
     super(message);
     this.name = "ApiRequestError";
   }
+}
+
+function retryAfter(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return Number.isFinite(delay) ? Math.max(0, delay) : undefined;
 }
 
 export async function requestJson<T>(base: string, path: string, options: RequestInit = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
@@ -15,9 +21,10 @@ export async function requestJson<T>(base: string, path: string, options: Reques
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(`${base}${path}`, { ...options, signal: controller.signal });
+    const retryAfterMs = retryAfter(response.headers.get("retry-after"));
     if (!(response.headers.get("content-type") || "").includes("application/json")) {
-      if ([502, 503, 504].includes(response.status)) {
-        throw new ApiRequestError(`The conversion server is starting up or busy (HTTP ${response.status}). Wait a minute and try again.`, response.status, true);
+      if ([429, 502, 503, 504].includes(response.status)) {
+        throw new ApiRequestError(`The conversion server is starting up or busy (HTTP ${response.status}). Wait a minute and try again.`, response.status, true, retryAfterMs);
       }
       throw new Error(`The server did not answer with JSON (HTTP ${response.status}). ` +
         (base ? "Check the backend URL in frontend/config.js." : "No backend URL is set in frontend/config.js."));
@@ -25,7 +32,7 @@ export async function requestJson<T>(base: string, path: string, options: Reques
     const data: unknown = await response.json();
     if (!response.ok) {
       const error = data && typeof data === "object" && "error" in data ? data.error : undefined;
-      throw new ApiRequestError(typeof error === "string" ? error : `Request failed (HTTP ${response.status}).`, response.status, [502, 503, 504].includes(response.status));
+      throw new ApiRequestError(typeof error === "string" ? error : `Request failed (HTTP ${response.status}).`, response.status, [502, 503, 504].includes(response.status), retryAfterMs);
     }
     return data as T;
   } catch (error) {

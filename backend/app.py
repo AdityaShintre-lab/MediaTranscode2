@@ -127,6 +127,7 @@ TEMPORARY_ERRNOS = {errno.EAGAIN, errno.EBUSY, errno.EINTR, errno.ETIMEDOUT}
 RETRY_ERROR = "The video processor was temporarily unavailable."
 CANCELLED = -999
 upload_tickets = {}  # (owner hash, ticket) -> (monotonic expiry, client IP)
+claimed_upload_tickets = set()  # Prevent replays from interfering with an in-flight upload.
 upload_attempts = defaultdict(deque)
 ticket_attempts = defaultdict(deque)
 MAX_PENDING_TICKETS_PER_IP = 8
@@ -229,7 +230,7 @@ def owned_job(job_id, owner_key):
 
 def upload_rate_allowed(ip):
     with lock:
-        return rate_allowed_locked(ip, time.time())
+        return rate_allowed_locked(ip, time.monotonic())
 
 
 def rate_allowed_locked(ip, now, *, attempts=upload_attempts, limit=None):
@@ -289,6 +290,7 @@ def add_response_headers(response):
             "Access-Control-Request-Headers", "Content-Type, Authorization"
         )
         response.headers["Access-Control-Max-Age"] = "600"
+        response.headers["Access-Control-Expose-Headers"] = "Retry-After"
     return response
 
 
@@ -307,13 +309,13 @@ def video_info(path):
         "ffprobe", "-v", "error", "-protocol_whitelist", "file",
         "-f", input_demuxer(path), "-show_entries",
         "format=duration:stream=codec_type,codec_name,codec_tag_string,profile,pix_fmt,level,field_order,width,height,color_transfer,avg_frame_rate,r_frame_rate,nb_frames,start_time"
-        ":stream_side_data=side_data_type,rotation:stream_tags=rotate", "-of", "json", str(path)
+        ":stream_disposition=attached_pic:stream_side_data=side_data_type,rotation:stream_tags=rotate", "-of", "json", str(path)
     ]
     result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=30)
     import json
     data = json.loads(result.stdout)
     streams = data.get("streams", [])
-    video = next((s for s in streams if s.get("codec_type") == "video" and s.get("width")), {})
+    video = next((s for s in streams if s.get("codec_type") == "video" and s.get("width") and not s.get("disposition", {}).get("attached_pic")), {})
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
     duration = float(data.get("format", {}).get("duration", 0))
     width = int(video.get("width") or 0)
@@ -596,9 +598,13 @@ def validate_output(output, source_info):
         return "ffprobe failed"
     if result["width"] < 2 or result["height"] < 2 or result["width"] % 2 or result["height"] % 2:
         return "bad dimensions"
-    allowed_difference = max(2, 0.05 * source_info["duration"])
-    if abs(result["duration"] - source_info["duration"]) > allowed_difference:
+    source_duration = source_info.get("duration_exact", source_info["duration"])
+    result_duration = result.get("duration_exact", result["duration"])
+    allowed_difference = max(0.1, min(2, 0.2 * source_duration), 0.05 * source_duration)
+    if abs(result_duration - source_duration) > allowed_difference:
         return "duration mismatch"
+    if source_info.get("has_audio") and not result.get("has_audio"):
+        return "missing audio"
     return None
 
 
@@ -611,6 +617,9 @@ def run_ffmpeg(command, job_id, total_duration, *, offset=0, deadline=None):
         job = jobs.get(job_id)
         if not job or job.get("status") != "Processing":
             return CANCELLED, notes
+        if deadline is not None and time.monotonic() >= deadline:
+            notes.append("FFmpeg exceeded its processing time limit.")
+            return 1, notes
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", bufsize=1
@@ -713,12 +722,12 @@ def checkpoint_shape(info):
 
 
 def encode_checkpoints(job_id, source, output, command_prefix, filters, video_args, audio_args, total, shape,
-                       *, audio_fallback=None):
+                       *, audio_fallback=None, deadline=None):
     frame_count, rate = shape
     chunk_frames = int(15 * rate)
     # Use fixed track timescales and assemble audio from the original once, so no
     # per-part AAC priming or audio timestamp resets enter the final MP4.
-    deadline = time.monotonic() + MAX_JOB_TIMEOUT_SECONDS
+    deadline = time.monotonic() + MAX_JOB_TIMEOUT_SECONDS if deadline is None else deadline
     progress_args = ["-progress", "pipe:1", "-nostats"]
     input_at = command_prefix.index("-i")
     pending = output.with_suffix(".part.mp4")
@@ -749,7 +758,7 @@ def encode_checkpoints(job_id, source, output, command_prefix, filters, video_ar
             seek = max(0, (first - Fraction(1, 4)) / rate)
             frames = min(chunk_frames, frame_count - first)
             args = list(command_prefix[:input_at]) + ["-ss", f"{float(seek):.6f}"] + command_prefix[input_at:input_at + 2]
-            args += ["-map", "0:v:0", "-an"] + filters + video_args + [
+            args += ["-map", "0:V:0", "-an"] + filters + video_args + [
                 "-frames:v", str(frames), "-video_track_timescale", "120000",
             ]
             run(args + progress_args + [str(pending)], int(first / rate * 1_000_000))
@@ -764,7 +773,7 @@ def encode_checkpoints(job_id, source, output, command_prefix, filters, video_ar
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-protocol_whitelist", "file", "-f", "concat", "-safe", "1", "-i", str(manifest),
             "-protocol_whitelist", "file", "-f", input_demuxer(source), "-i", str(source),
-            "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy",
+            "-map", "0:V:0", "-map", "1:a:0?", "-c:v", "copy",
         ]
         mux_suffix = ["-movflags", "+faststart"] + progress_args + [str(output)]
         try:
@@ -863,7 +872,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             not COMPRESSION_MEMORY_PROFILE or info["width"] % 2 or info["height"] % 2
         ):
             video_filters = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-        command_prefix += ["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
+        command_prefix += ["-map", "0:V:0", "-map", "0:a:0?", "-sn", "-dn"]
         filter_args = ["-vf", video_filters] if video_filters else []
         # Conversion changes resolution/format, not audio quality. Keep compatible
         # AAC packets intact instead of needlessly encoding them a second time.
@@ -917,10 +926,11 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             operation == "convert" and checkpoint_preset and not info.get("is_hdr")
             and encoder_attempts[0][0] != "copy"
         ) else None
+        deadline = time.monotonic() + MAX_JOB_TIMEOUT_SECONDS
         if shape:
             encoder_name = "libx264"
             encode_checkpoints(job_id, source, output, command_prefix, filter_args, cpu_video_args, audio_args,
-                               total, shape, audio_fallback=audio_fallback)
+                               total, shape, audio_fallback=audio_fallback, deadline=deadline)
             with lock:
                 jobs[job_id]["encoder"] = encoder_name
         else:
@@ -931,7 +941,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
                 output.unlink(missing_ok=True)
                 command = command_prefix + encoder_args + command_suffix
                 # Keep progress arguments after the encoder options and before the output path.
-                code, notes = run_ffmpeg(command, job_id, total)
+                code, notes = run_ffmpeg(command, job_id, total, deadline=deadline)
                 last_notes = notes
                 if is_cancelled(job_id) or code == CANCELLED:
                     raise JobCancelled()
@@ -970,7 +980,7 @@ def convert(job_id, source, output, preset, enhance=False, operation="convert", 
             code, notes = run_ffmpeg(
                 command_prefix + target_media_args(retry_video_rate, retry_audio_rate, info, filter_args)
                 + target_encoder_args(retry_video_rate, encode_preset) + memory_args + command_suffix,
-                job_id, total,
+                job_id, total, deadline=deadline,
             )
             if code == CANCELLED or is_cancelled(job_id):
                 raise JobCancelled()
@@ -1083,14 +1093,22 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
                 try:
                     if not durable_media.restore(file_key("src", source), source):
                         raise StorageError("The original video is no longer available.", 404)
-                except StorageError as error:
+                except (StorageError, OSError) as error:
+                    message = str(error) if isinstance(error, StorageError) else "Temporary video storage is unavailable. Retry if available."
+                    if isinstance(error, OSError):
+                        app.logger.exception("Could not restore original video")
                     with lock:
                         if job_id in jobs and jobs[job_id]["status"] == "Processing":
-                            jobs[job_id].update(status="Failed", error=str(error))
+                            jobs[job_id].update(status="Failed", error=message)
                     can_retry = True
                     return
             can_retry = convert(job_id, source, output, preset, enhance, operation, compression, target_size_mb,
                                 source_info=source_info)
+    except Exception:
+        app.logger.exception("Unexpected job worker failure for %s", job_id)
+        with lock:
+            if job_id in jobs and jobs[job_id].get("status") in ("Queued", "Processing"):
+                jobs[job_id].update(status="Failed", error="Conversion failed unexpectedly. Please try again.")
     finally:
         with lock:
             current = jobs.get(job_id)
@@ -1101,8 +1119,11 @@ def run_job(job_id, source, output, preset, enhance=False, operation="convert", 
                 except OSError:
                     app.logger.exception("Could not remove incomplete output")
             if allow_retry and can_retry and current and current.get("status") == "Failed":
-                retain_retry_source_locked(job_id, source, output,
-                                           (preset, enhance, operation, compression, target_size_mb))
+                try:
+                    retain_retry_source_locked(job_id, source, output,
+                                               (preset, enhance, operation, compression, target_size_mb))
+                except Exception:
+                    app.logger.exception("Could not retain the original video for retry")
             try:
                 finalize_job_locked(job_id, source, output)
             except JobStoreError:
@@ -1269,11 +1290,15 @@ else:
 
 @app.get("/api/health")
 def health():
+    ffmpeg = shutil.which("ffmpeg") is not None
+    ffprobe = shutil.which("ffprobe") is not None
+    ready = ffmpeg and ffprobe
     return jsonify({
-        "status": "ok", "message": "MediaTranscode is running",
-        "ffmpeg": shutil.which("ffmpeg") is not None, "ffprobe": shutil.which("ffprobe") is not None,
+        "status": "ok" if ready else "error",
+        "message": "MediaTranscode is running" if ready else "Required video processing tools are unavailable.",
+        "ffmpeg": ffmpeg, "ffprobe": ffprobe,
         "resumable_uploads": durable_media is not None,
-    })
+    }), 200 if ready else 503
 
 
 @app.post("/api/upload-tickets")
@@ -1320,11 +1345,15 @@ def upload_with_ticket(ticket):
     with lock:
         if upload_tickets.get(key, (0, None))[0] <= time.monotonic():
             return jsonify(error="Upload cancelled or expired."), 409
+        if key in claimed_upload_tickets:
+            return jsonify(error="Upload already in progress."), 409
+        claimed_upload_tickets.add(key)
     try:
         return upload(ticket=ticket)
     finally:
         with lock:
             upload_tickets.pop(key, None)
+            claimed_upload_tickets.discard(key)
 
 
 def conversion_settings(form):
@@ -1623,11 +1652,10 @@ def begin_chunked_upload(upload_id, extension):
         already = chunk_jobs_locked(owner_hash, upload_id)
         if already:
             return jsonify(jobs=already, admitted=True)
-        if not rate_allowed_locked(request.remote_addr or "unknown", time.time(), attempts=ticket_attempts, limit=TICKET_RATE_LIMIT):
+        if not rate_allowed_locked(request.remote_addr or "unknown", time.monotonic(), attempts=ticket_attempts, limit=TICKET_RATE_LIMIT):
             return jsonify(error="Too many upload requests. Try again later."), 429
-    if request.content_length is not None and request.content_length > 16384:
-        raise RequestEntityTooLarge()
-    data = request.get_json(silent=True) or {}
+    request.max_content_length = 16384
+    data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify(error="Invalid upload metadata."), 400
     size = data.get("size")
@@ -1774,7 +1802,7 @@ def retry_job(job_id):
         owner_hash = owner_key_hash(owner_key)
         if sum(1 for j in jobs.values() if j["status"] in ("Queued", "Processing") and hmac.compare_digest(j.get("owner_hash", ""), owner_hash)) >= MAX_OWNER_ACTIVE_JOBS:
             return jsonify(error="You have reached your active job limit. Wait for current jobs to finish before retrying."), 429
-        if not rate_allowed_locked(request.remote_addr or "unknown", now):
+        if not rate_allowed_locked(request.remote_addr or "unknown", time.monotonic()):
             return jsonify(error="Too many requests from this connection. Please wait before retrying."), 429
 
         previous = dict(job)
