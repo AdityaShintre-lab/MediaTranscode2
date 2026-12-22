@@ -46,7 +46,8 @@ jobs:
         env:
           DATA_DIR: ${{ runner.temp }}/smoke-data
           SOURCE_REVISION: ${{ github.sha }}
-        run: "$RUNNER_TEMP/smoke-venv/bin/python" -m unittest discover -s tests -p test_live_release_smoke.py -v
+        run: |
+          "$RUNNER_TEMP/smoke-venv/bin/python" -m unittest discover -s tests -p test_live_release_smoke.py -v
       - name: Run live smoke
         if: steps.deployment.outputs.runner_staging != 'true'
         env:
