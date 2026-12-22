@@ -99,3 +99,24 @@ test('visible Skip intro control opens the workspace', async ({ page }) => {
   await expect(page.locator('#library-page')).toBeVisible();
   await expect(page.locator('#app')).not.toHaveClass(/is-entering/);
 });
+
+test('switching from a trim to compression ignores the hidden range', async ({ page }, testInfo) => {
+  const uploads = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && request.url().includes('/api/upload')) uploads.push(request.postData() || '');
+  });
+  await page.goto('/');
+  await page.locator('[data-page="upload"]').click();
+  await page.locator('#video-file').setInputFiles(await sample(testInfo));
+  await page.locator('#video-encoder').selectOption('server');
+  await page.locator('#trim-start').fill('0.2');
+  await page.locator('#trim-end').fill('0.8');
+  await page.locator('#operation').selectOption('compress');
+  await expect(page.locator('#trim-start')).toBeDisabled();
+  await expect(page.locator('#trim-end')).toBeDisabled();
+  await page.locator('#upload-button').click();
+  await expect(page.locator('#queue-page')).toHaveClass(/active-page/);
+  await expect(page.locator('#queue-list .status.Done')).toHaveCount(1, { timeout: 45_000 });
+  expect(uploads.length).toBeGreaterThan(0);
+  expect(uploads.join('')).not.toMatch(/name="trim_(start|end)"/);
+});

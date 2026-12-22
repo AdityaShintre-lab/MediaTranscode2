@@ -502,6 +502,8 @@ const compressionSelect = $("compression");
 function updateOperationControls() {
   const isCompress = operationSelect.value === "compress";
   $("conversion-controls").hidden = isCompress;
+  $("trim-start").disabled = isCompress;
+  $("trim-end").disabled = isCompress;
   $("compression-controls").hidden = !isCompress;
   $("target-size-field").hidden = compressionSelect.value !== "target";
   $("upload-button").textContent = isCompress ? "Start compression" : "Start conversion";
@@ -534,8 +536,8 @@ $("upload-form").addEventListener("submit", async event => {
   const compression = compressionSelect.value;
   const encoder = $("video-encoder").value;
   const enhance = $("enhance-sharpness").checked && operation === "convert";
-  const trimStart = $("trim-start").value.trim();
-  const trimEnd = $("trim-end").value.trim();
+  const trimStart = operation === "convert" ? $("trim-start").value.trim() : "";
+  const trimEnd = operation === "convert" ? $("trim-end").value.trim() : "";
   const trimmed = trimStart !== "" || trimEnd !== "";
   if (trimmed && (operation !== "convert" || (trimStart && (!Number.isFinite(Number(trimStart)) || Number(trimStart) < 0)) ||
       (trimEnd && (!Number.isFinite(Number(trimEnd)) || Number(trimEnd) <= 0)) ||
